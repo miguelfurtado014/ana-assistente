@@ -1,0 +1,3 @@
+Pillow==13.0.0
+tzdata==2026.6
+winrt-Windows.Devices.Geolocation==4!10.0.28000.2957; sys_platform == "win32"

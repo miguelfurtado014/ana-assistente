@@ -1,0 +1,10 @@
+/.codex/
+/AGENTS.md
+/Backups/
+/Scripts/Friday.Preferencias.json
+*.zip
+*.sqlite3*
+__pycache__/
+*.py[cod]
+.venv/
+.env*
