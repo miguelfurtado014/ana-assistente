@@ -3,8 +3,11 @@
 import json
 import os
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
 
 VAULT = Path(os.environ.get("FRIDAY_VAULT") or "G:/Meu Drive/Obsidian/Trabalho")
 SECTIONS = re.compile(
@@ -25,15 +28,21 @@ def read_note(path):
 
 
 def properties(path, *, text=None):
-    match = re.match(r"\A---\n(.*?)\n---(?:\n|\Z)", read_note(path) if text is None else text, re.S)
-    result = {}
-    if match:
-        for key, value in re.findall(r"^([a-z_]+):[ \t]*(.*)$", match[1], re.M):
-            try:
-                result[key] = json.loads(value)
-            except ValueError:
-                result[key] = value
-    return result
+    match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", read_note(path) if text is None else text, re.S)
+    if not match:
+        return {}
+    try:
+        result = YAML(typ="safe", pure=True).load(match[1])
+    except YAMLError as error:
+        raise ValueError("Propriedades YAML inválidas.") from error
+    if result is None:
+        return {}
+    if not isinstance(result, dict) or any(not isinstance(key, str) for key in result):
+        raise ValueError("As propriedades da nota precisam ser um mapa.")
+    return {
+        key: value.isoformat() if isinstance(value, (date, datetime)) else value
+        for key, value in result.items()
+    }
 
 
 def iso_week(day):
@@ -41,39 +50,145 @@ def iso_week(day):
     return f"{year}-W{week:02}"
 
 
-def find_period(message, today):
-    explicit_week = re.search(r"\b(\d{4})-W(\d{2})\b", message, re.I)
-    without_ficha = re.sub(r"\b\d+/\d{4}\b", "", message)
-    explicit = re.search(r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}(?:/\d{4})?)\b", without_ficha)
-    day = today
-    if explicit_week:
-        day = date.fromisocalendar(int(explicit_week[1]), int(explicit_week[2]), 1)
-        return iso_week(day), day
-    if explicit:
-        value = explicit[0]
-        if "-" in value:
-            day = date.fromisoformat(value)
+DATE_TOKEN = r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}(?:/\d{4})?)\b"
+DAY_TOKEN = rf"(?:{DATE_TOKEN}|\b(?:hoje|amanh[ãa]|ontem)\b)"
+FICHA = re.compile(r"\bficha\s*(?:n[º°o]\s*)?(\d+/\d{4})\b", re.I)
+PERIOD_TOKEN = (
+    rf"\b\d{{4}}-W\d{{2}}\b|{DATE_TOKEN}|"
+    r"\b(?:semana passada|semana anterior|semana que vem|próxima semana|"
+    r"esta semana|nessa semana|semana atual|hoje|amanh[ãa]|ontem|semana)\b"
+)
+
+
+def parse_day(value, today):
+    shifted = {"hoje": 0, "amanhã": 1, "amanha": 1, "ontem": -1}
+    if value in shifted:
+        return today + timedelta(days=shifted[value])
+    if "-" in value:
+        return date.fromisoformat(value)
+    day, month, *year = map(int, value.split("/"))
+    return date(year[0] if year else today.year, month, day)
+
+
+def find_periods(message, today):
+    query = FICHA.sub("", message.casefold())
+    tokens = re.finditer(rf"({DAY_TOKEN})\s*(?:até|a|[-–—])\s*({DAY_TOKEN})|({PERIOD_TOKEN})", query)
+    periods = []
+    for first, last, value in (match.groups() for match in tokens):
+        if first:
+            start, end = parse_day(first, today), parse_day(last, today)
+            if end < start:
+                raise ValueError("O fim do intervalo ficou antes do início.")
+            periods.extend((day.isoformat(), day) for day in (
+                start + timedelta(days=offset) for offset in range((end - start).days + 1)
+            ))
+            continue
+        if re.fullmatch(r"\d{4}-w\d{2}", value):
+            year, week = map(int, value.split("-w"))
+            day = date.fromisocalendar(year, week, 1)
+            periods.append((iso_week(day), day))
+        elif "semana" in value:
+            offset = -7 if value in {"semana passada", "semana anterior"} else 7 if value in {
+                "semana que vem", "próxima semana"
+            } else 0
+            day = today + timedelta(days=offset)
+            periods.append((iso_week(day), day))
         else:
-            parts = [int(part) for part in value.split("/")]
-            day = date(parts[2] if len(parts) == 3 else today.year, parts[1], parts[0])
-    elif re.search(r"\bsemana (passada|anterior)\b", message, re.I):
-        day -= timedelta(days=7)
-    elif re.search(r"\b(próxima semana|semana que vem)\b", message, re.I):
-        day += timedelta(days=7)
-    elif re.search(r"\bamanh[ãa]\b", message, re.I):
-        day += timedelta(days=1)
-    elif re.search(r"\bontem\b", message, re.I):
-        day -= timedelta(days=1)
-    wants_week = re.search(r"\b(semana|em aberto|pendências)\b", message, re.I)
-    relative_day = re.search(r"\b(hoje|amanhã|ontem)\b", message, re.I)
-    return (iso_week(day) if wants_week and not (explicit or relative_day) else day.isoformat()), day
+            day = parse_day(value, today)
+            periods.append((day.isoformat(), day))
+    if not periods:
+        period = iso_week(today) if re.search(r"\b(em aberto|pendências)\b", query) else today.isoformat()
+        periods.append((period, today))
+    return list(dict.fromkeys(periods))
 
 
-def query_bases(message, today, vault=VAULT, *, all_pending=False):
+def find_period(message, today):
+    return find_periods(message, today)[0]
+
+
+def query_periods(message, today, vault=VAULT):
+    return [query_bases(message, today, vault, period_spec=period) for period in find_periods(message, today)]
+
+
+def is_closed(note):
+    return bool(note.get("conclusao") or re.match(
+        r"^\W*(?:concluíd|cancelad|encerrad|resolvid|finalizad)", str(note.get("situacao") or ""), re.I
+    ))
+
+
+def local_agenda(message, today, vault=VAULT):
+    query = message.strip().casefold().rstrip("?.!")
+    prefix = re.match(
+        r"^(?:o que tenho(?:\s+(?:em aberto|pendente))?|mostre(?:\s+me)?(?:\s+todas)?"
+        r"(?:\s+as)?(?:\s+(?:atividades|pendências|compromissos))?|"
+        r"quais (?:são )?(?:as |os )?(?:atividades|pendências|compromissos)|pendências|agenda)"
+        r"(?P<periodos>.*)$", query,
+    )
+    if not prefix:
+        return None
+    suffix = re.sub(PERIOD_TOKEN, " ", prefix["periodos"])
+    suffix = re.sub(r"\b(?:para|de|da|do|em|até|a|e|na|no|aberto|pendentes?)\b|[,;–—-]", "", suffix).strip()
+    if suffix or not (prefix["periodos"].strip() or re.search(r"\b(?:aberto|pendên|pendente)", query)):
+        return None
+    pending_only = bool(re.search(r"\b(pendências|pendente|em aberto)\b", query))
+    groups = []
+    for result in query_periods(query, today, vault):
+        period = result["periodo"]
+        group = f"- Semana {period}" if "-W" in period else (
+            f"- {'Hoje' if period == today.isoformat() else 'Dia'} — {date.fromisoformat(period):%d/%m}"
+        )
+        rows = result["atividades"]
+        if "-W" not in period:
+            rows = [row for row in rows if period in (row.get("periodos") or []) or
+                    row.get("data") == period or row.get("periodo") == period]
+        if pending_only:
+            rows = [row for row in rows if not is_closed(row)]
+        lines = [group]
+        for row in sorted(rows, key=lambda row: (str(row.get("data") or ""), row.get("hora") or "99:99", row.get("atividade") or "")):
+            if row.get("atividade"):
+                day_prefix = f"{date.fromisoformat(row['data']):%d/%m} · " if "-W" in period and re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}", str(row.get("data") or "")
+                ) else ""
+                time = f"{row['hora']} — " if row.get("hora") else ""
+                status = f" · {row['situacao']}" if row.get("situacao") else ""
+                deadline = row.get("prazo_texto") or row.get("prazo")
+                due = f" · Prazo {deadline}" if deadline and deadline != "Sem prazo" else ""
+                lines.append(f"  - {day_prefix}{time}{row['atividade']}{status}{due}")
+        if len(lines) == 1:
+            lines.append(f"  - {result.get('erro') or 'Nenhum registro.'}")
+        groups.append("\n".join(lines))
+    return "\n".join(groups)
+
+
+def local_status(message, today, vault=VAULT):
+    request = re.fullmatch(r"\s*(?:qual (?:é )?o status d[aeo]|como est[áa]|status d[aeo])\s+(.+?)\s*[?.!]?\s*", message, re.I)
+    if not request:
+        return None
+    name = re.sub(r"^(?:a |o |atividade )+", "", request[1], flags=re.I).casefold()
+    if FICHA.fullmatch(name):
+        result = query_bases(name, today, vault)
+        historical = result.get("demanda_historica")
+        matches = result["atividades"] or ([historical] if historical else [])
+    else:
+        matches = [
+            row for row in query_bases(today.isoformat(), today, vault, all_pending=True)["atividades"]
+            if str(row.get("atividade") or "").casefold() == name
+        ]
+    if len(matches) != 1 or not matches[0].get("atividade"):
+        return None
+    row = matches[0]
+    lines = [f"{row['atividade']} — {row.get('situacao') or 'Situação sem registro'}."]
+    for key, label in (("inicio", "Início"), ("prazo", "Prazo"), ("conclusao", "Conclusão"), ("observacoes", "Observações")):
+        if row.get(key):
+            lines.append(f"{label}: {row[key]}")
+    return "\n".join(lines)
+
+
+def query_bases(message, today, vault=VAULT, *, all_pending=False, period_spec=None):
     historical = vault / "Histórico em Bases"
     current = vault / "Secretaria em Bases"
-    period, day = find_period(message, today)
-    ficha = re.search(r"\bficha\s*(?:n[º°o]\s*)?(\d+/\d{4})\b", message, re.I)
+    period, day = period_spec or find_period(message, today)
+    ficha = FICHA.search(message)
     identifier = f"ficha:{ficha[1]}" if ficha else None
     cutover = json.loads(read_note(current / "Virada.json"))
     weekly = "-W" in period
@@ -107,8 +222,7 @@ def query_bases(message, today, vault=VAULT, *, all_pending=False):
                 matches = note.get("identificador") == identifier
             else:
                 matches = all_pending or period in periods or (
-                    iso_week(day) in periods and note.get("situacao", "").casefold()
-                    not in {"concluída", "cancelada"}
+                    iso_week(day) in periods and not is_closed(note)
                 )
             if matches:
                 result["atividades"].append({**note, "nota": str(path)})
@@ -136,9 +250,7 @@ def morning_pending(day, vault=VAULT):
     groups = {"hoje": [], "outras_pendencias": [], "aguardando_terceiros": []}
     for note in snapshot["atividades"]:
         status = str(note.get("situacao") or "")
-        if note.get("conclusao") or re.match(
-            r"^\W*(concluíd[ao]|cancelad[ao]|encerrad[ao]|resolvid[ao]|finalizad[ao])\b", status, re.I
-        ):
+        if is_closed(note):
             continue
         title = str(note.get("atividade") or "")
         event = str(note.get("tipo_atividade") or "").casefold() in {"evento", "compromisso", "reunião"}
@@ -160,6 +272,9 @@ def morning_pending(day, vault=VAULT):
 
 
 def search_vault(message, vault=VAULT):
+    if profile := find_profile(message, vault):
+        text = read_note(profile)
+        return [{"nota": str(profile), "linha": 1, "trecho": text[:1200]}]
     terms = list(dict.fromkeys(
         word for word in re.findall(r"\d+/\d{4}|[^\W_]{2,}", message.casefold())
         if word not in STOP_WORDS
@@ -206,3 +321,14 @@ def search_vault(message, vault=VAULT):
                 if matches == 12:
                     break
     return [item for _, item in sorted(ranked.values(), key=lambda item: -item[0])[:8]]
+
+
+def find_profile(message, vault=VAULT):
+    request = re.fullmatch(r"\s*(?:quem [ée]|(?:mostre o )?perfil d[aeo])\s+(.+?)\s*[?.!]?\s*", message, re.I)
+    if not request:
+        return None
+    name = " ".join(request[1].casefold().split())
+    people = list((vault / "04 - Pessoas").rglob("*.md"))
+    exact = [path for path in people if path.stem.casefold() == name]
+    matches = exact or [path for path in people if path.stem.casefold().startswith(name + " ")]
+    return matches[0] if len(matches) == 1 else None

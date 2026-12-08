@@ -6,7 +6,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from friday_vault import VAULT, iso_week, query_bases
+from friday_vault import VAULT, is_closed, iso_week, query_bases
 
 
 def main():
@@ -33,7 +33,7 @@ def main():
                 "prazo": item.get("prazo_texto") or item.get("prazo"),
             }
             for item in records
-            if not str(item.get("situacao") or "").casefold().startswith(("concluíd", "cancelad", "encerrad", "resolvid"))
+            if not is_closed(item)
         ],
         "conferir": [{"motivo": base["erro"]}] if base.get("erro") else [],
     }

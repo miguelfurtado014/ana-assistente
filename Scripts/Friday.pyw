@@ -2,8 +2,8 @@
 
 import argparse
 import ctypes
-import os
 import re
+import sqlite3
 import sys
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +14,7 @@ from tkinter import filedialog, messagebox
 from PIL import Image, ImageDraw, ImageTk
 from friday_engine import BRAZIL, FridayEngine, Usage, get_display_usage, quota_remaining, usage_message
 from friday_vault import VAULT
-from friday_work import claim_morning, claim_windows_morning
+from friday_state import StateStore, state_path
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "Assets"
@@ -61,12 +61,14 @@ class FridayWindow:
         self.root = root
         self.attachment = None
         self.test_vault = test_vault
-        self.engine = FridayEngine(work_enabled=True) if test_vault is None else FridayEngine(
-            vault=test_vault, preference_file=test_vault / "Friday.Preferencias.json", work_enabled=True,
+        self.state = StateStore(state_path() if test_vault is None else test_vault / ".friday-estado.sqlite3")
+        self.engine = FridayEngine(work_enabled=True, state=self.state) if test_vault is None else FridayEngine(
+            vault=test_vault, preference_file=test_vault / "Friday.Preferencias.json", work_enabled=True, state=self.state,
         )
         self.worker = ThreadPoolExecutor(max_workers=2)
         self.reply_job = None
         self.morning_due = None
+        self.last_morning_check = None
         self.usage_job = None
         self.usage = Usage()
         self.usage_details_requested = False
@@ -181,21 +183,25 @@ class FridayWindow:
         now = datetime.now(BRAZIL)
         if (now.hour, now.minute) == (8, 15):
             self.morning_due = now
-        if (self.morning_due and self.morning_due.date() == now.date() and self.reply_job is None
-                and not self.entry.get().strip() and not self.attachment and not self.engine.pending_work):
+        due = bool(self.morning_due and self.morning_due.date() == now.date())
+        after_start = (now.hour, now.minute) >= (8, 15)
+        minute = now.replace(second=0, microsecond=0)
+        if (after_start and self.last_morning_check != minute and self.reply_job is None
+                and not self.entry.get().strip() and not self.attachment):
+            self.last_morning_check = minute
             try:
+                legacy_done = False
                 if self.test_vault is None:
-                    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-                    claimed = claim_windows_morning(local / "Friday" / "UltimaRotina.txt", now.date())
-                else:
-                    claimed = claim_morning(self.test_vault / ".friday-rotina", self.morning_due)
-                self.morning_due = None
-                if claimed:
-                    self.start_reply(self.engine.reply, "Resumo das 8h15")
-            except OSError as error:
-                if getattr(error, "winerror", None) not in {32, 33}:
+                    ledger = self.state.path.with_name("UltimaRotina.txt")
+                    if ledger.is_file():
+                        with ledger.open("rb") as stream:
+                            legacy_done = stream.read(10) == now.date().isoformat().encode("ascii")
+                attempt = self.state.claim_morning(now, due=due, legacy_done=legacy_done)
+                if attempt:
                     self.morning_due = None
-                    self.add_message("F.R.I.D.A.Y", "Não consegui iniciar a rotina das 8h15, chefe.", "assistente")
+                    self.start_reply(self.engine.run_scheduled_morning, now, attempt)
+            except (OSError, sqlite3.Error) as error:
+                self.engine.report("iniciar_rotina", error)
         self.root.after(5000, self.check_morning)
 
     def poll_reply(self):
@@ -204,12 +210,15 @@ class FridayWindow:
             return
         try:
             answer = self.reply_job.result()
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError) as error:
+            self.engine.report("responder", error)
             answer = "Não consegui concluir a consulta, chefe. Confira a disponibilidade do Codex e do cofre."
-        except Exception:
+        except Exception as error:
+            self.engine.report("responder", error)
             answer = "A consulta foi interrompida, chefe."
         self.reply_job = None
-        self.add_message("F.R.I.D.A.Y", answer, "assistente")
+        if answer:
+            self.add_message("F.R.I.D.A.Y", answer, "assistente")
         self.send_button.configure(state="normal", text="➤ Enviar")
         self.entry.focus_set()
         self.refresh_usage()

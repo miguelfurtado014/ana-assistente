@@ -9,6 +9,10 @@ import tempfile
 import unicodedata
 from datetime import date, timedelta
 
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
+from ruamel.yaml.nodes import MappingNode, SequenceNode
+
 from friday_vault import iso_week, properties, read_note
 
 OPERATIONAL = "Secretaria em Bases"
@@ -92,12 +96,27 @@ def replace_checked(path, original, updated):
 
 
 def set_property(fields, key, value):
-    entry = re.compile(rf"^{re.escape(key)}:[^\r\n]*", re.M)
-    value_text = encode_property(key, value)
-    updated, count = entry.subn(lambda _: f"{key}: {value_text}", fields)
-    if count != 1:
+    try:
+        root = YAML(typ="safe", pure=True).compose(fields)
+    except YAMLError as error:
+        raise WorkConflict("Não consegui ler as propriedades da nota.") from error
+    matches = [(name, node) for name, node in root.value if name.value == key] if isinstance(root, MappingNode) else []
+    if len(matches) != 1:
         raise WorkConflict(f"Propriedade inválida na demanda: {key}.")
-    return updated
+    name, node = matches[0]
+
+    def value_end(item):
+        if isinstance(item, (SequenceNode, MappingNode)) and item.flow_style is False and item.value:
+            last = item.value[-1]
+            return value_end(last[-1] if isinstance(item, MappingNode) else last)
+        return item.end_mark.index
+
+    start = name.end_mark.index
+    colon = fields.index(":", start)
+    end = max(colon + 1, value_end(node))
+    while end > colon + 1 and fields[end - 1] in "\r\n":
+        end -= 1
+    return fields[:colon + 1] + " " + encode_property(key, value) + fields[end:]
 
 
 def one_line(value, limit=2000):
@@ -148,7 +167,7 @@ def update_demand(vault, snapshot, operation, today, *, staged=None):
     if action == "editar":
         fields = operation.get("campos")
         if isinstance(fields, dict) and "responsaveis" in fields:
-            fields = {**fields, "responsaveis": people_links(vault, fields["responsaveis"])}
+            fields = {**fields, "responsaveis": people_links(vault, fields["responsaveis"], staged=staged)}
         updates = edit_fields(fields, note)
         if not updates:
             return "Essa atualização já está registrada, chefe."
@@ -205,7 +224,7 @@ def update_demand(vault, snapshot, operation, today, *, staged=None):
         updates["evidencia"] = evidence
         event += f" Comprovante: {evidence}"
     if mentioned := operation.get("envolvidos"):
-        additions = people_links(vault, mentioned)
+        additions = people_links(vault, mentioned, staged=staged)
         existing = note.get("responsaveis") or []
         if isinstance(existing, str):
             existing = re.split(r"\s+e\s+(?=\[\[)|\s*;\s*", existing)
@@ -217,7 +236,9 @@ def update_demand(vault, snapshot, operation, today, *, staged=None):
 
     raw = original.decode("utf-8-sig")
     if f"- {event}" in raw.splitlines():
-        return "Essa atualização já está registrada, chefe."
+        if "responsaveis" not in updates or updates["responsaveis"] == note.get("responsaveis"):
+            return "Essa atualização já está registrada, chefe."
+        event = f"Envolvidos atualizados em {day}. " + ", ".join(updates["responsaveis"])
     if action != "editar" and (note.get("conclusao") or status in {"concluída", "cancelada"}):
         raise WorkConflict("A demanda já está encerrada. Chefe, confirme qual registro precisa de correção.")
     fields = FRONT.match(raw)
@@ -340,7 +361,7 @@ def encode_property(key, value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def people_links(vault, names):
+def people_links(vault, names, *, staged=None):
     if not isinstance(names, list) or len(names) > 10:
         raise WorkConflict("Pode confirmar os responsáveis e envolvidos, chefe?")
     profiles = None
@@ -358,6 +379,8 @@ def people_links(vault, names):
                 continue
         if profiles is None:
             profiles = list((vault / "04 - Pessoas").rglob("*.md"))
+            profiles.extend(path for path, original, updated in staged or []
+                            if original is None and updated is not None and path.is_relative_to(vault / "04 - Pessoas"))
         if (wiki := re.fullmatch(r"\[\[([^|\]]+)(?:\|[^\]]+)?\]\]", name)) and "/" in wiki[1]:
             matches = [path for path in profiles if path.relative_to(vault).with_suffix("").as_posix() == wiki[1]]
         else:
@@ -367,10 +390,50 @@ def people_links(vault, names):
             matches = exact or [path for path in profiles if key and activity_key(path.stem).startswith(key + " ")]
         if len(matches) != 1:
             reason = "encontrei mais de um perfil para" if matches else "não encontrei um perfil para"
+            if not matches and re.fullmatch(r"[^\W\d_][^\W\d_\s.'’-]*(?:[ .'’-]+[^\W\d_]+)+", name) and not re.match(
+                r"(?:responsável|responsavel|técnico|tecnico|equipe|time|cliente|pessoa)\b", name, re.I
+            ):
+                raise DetailsRequired(f"Chefe, não encontrei um perfil para {name}. Posso cadastrá-lo com os dados que você informou?")
             raise DetailsRequired(f"Chefe, {reason} {name}. Qual é o nome completo ou o link da pessoa?")
         profile = matches[0]
         links.append(f"[[{profile.relative_to(vault).with_suffix('').as_posix()}|{profile.stem}]]")
     return list(dict.fromkeys(links))
+
+
+def stage_person(vault, operation, staged):
+    name = one_line(operation.get("nome") or "", 120)
+    if not re.fullmatch(r"[^\W\d_][^\W\d_\s.'’-]*(?:[ .'’-]+[^\W\d_]+)+", name):
+        raise DetailsRequired("Qual é o nome completo da pessoa, chefe?")
+    root = safe_path(vault, vault / "04 - Pessoas")
+    existing = [path for path in root.rglob("*.md") if activity_key(path.stem) == activity_key(name)]
+    if len(existing) > 1:
+        raise DetailsRequired(f"Encontrei mais de um perfil de {name}, chefe. Qual é o link correto?")
+    if existing:
+        return "Essa pessoa já tem um perfil, chefe."
+    area = one_line(operation.get("departamento") or "", 120)
+    choices = [folder for folder in root.glob("*") if folder.is_dir() and activity_key(folder.name) == activity_key(area)]
+    folder = choices[0] if len(choices) == 1 else root / "A confirmar"
+    path = safe_path(vault, folder / f"{name}.md")
+    if any(item[0] == path for item in staged):
+        return "Essa pessoa já está no cadastro deste pedido, chefe."
+    role = one_line(operation.get("funcao") or "", 160)
+    place = one_line(operation.get("localizacao_trabalho") or "", 160)
+    company = one_line(operation.get("empresa") or "", 120)
+    fields = {
+        "tipo": "pessoa", "nome": name, "departamento": area or None, "funcao": role or None,
+        "empresa": company or None, "localizacao_trabalho": place or None, "email": None, "telefone": None,
+        "status": "ativo", "tags": ["pessoa"],
+    }
+    front = "\n".join(f"{key}: {encode_property(key, value)}" for key, value in fields.items())
+    details = "\n".join(f"- **{label}:** {value}" for label, value in (
+        ("Departamento", area), ("Função", role), ("Empresa", company), ("Localização de trabalho", place),
+    ) if value)
+    text = f"---\n{front}\n---\n\n# {name}\n"
+    if details:
+        text += f"\n## Informações\n\n{details}\n"
+    text += "\n## Histórico de atividades\n\nAs atividades vinculadas aparecem nos Backlinks do Obsidian.\n"
+    staged.append((path, None, text.encode("utf-8")))
+    return "Pronto, chefe. Perfil cadastrado."
 
 
 def creation_question(operation):
@@ -431,7 +494,7 @@ def stage_new_demand(vault, snapshots, operation, today, staged):
         "atividade": title, "tipo_atividade": kind, "situacao": "Planejada",
         "inicio": None, "data": stamp, "hora": hour,
         "projeto_area": area or None,
-        "prazo": deadline, "responsaveis": people_links(vault, people),
+        "prazo": deadline, "responsaveis": people_links(vault, people, staged=staged),
         "evidencia": one_line(operation.get("evidencia") or "") or None,
         "conclusao": None, "observacoes": one_line(operation.get("observacoes") or "") or None,
         "periodos": [stamp, week] if stamp else [week],
@@ -529,41 +592,3 @@ def prepare_periods(vault, today):
         except (OSError, ValueError):
             issues.append(stamp)
     return issues
-
-
-def claim_morning(folder, now):
-    if (now.hour, now.minute) != (8, 15):
-        return False
-    folder.mkdir(parents=True, exist_ok=True)
-    try:
-        with (folder / f"{now.date().isoformat()}.run").open("x", encoding="ascii"):
-            pass
-    except FileExistsError:
-        return False
-    return True
-
-
-def claim_windows_morning(ledger, day):
-    """Usa o mesmo controle diário da versão anterior e abre o arquivo sem compartilhamento."""
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    open_file = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
-    open_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    open_file.restype = wintypes.HANDLE
-    handle = open_file(str(ledger), 0xC0000000, 0, None, 4, 0x80, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY), "r+b") as stream:
-        stamp = day.isoformat().encode("ascii")
-        if stream.read(len(stamp)) == stamp:
-            return False
-        stream.seek(0)
-        stream.write(stamp)
-        stream.truncate()
-        stream.flush()
-        os.fsync(stream.fileno())
-    return True

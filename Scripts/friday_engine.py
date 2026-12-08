@@ -2,6 +2,7 @@
 
 import asyncio
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -18,8 +19,8 @@ from queue import Empty, Queue
 from threading import Thread
 from zoneinfo import ZoneInfo
 
-from friday_vault import VAULT, morning_pending, query_bases, search_vault
-from friday_work import DetailsRequired, StartDateRequired, WorkConflict, commit_demands, demand_snapshot, is_meeting, one_line, prepare_periods, stage_new_demand, update_demand
+from friday_vault import VAULT, find_profile, local_agenda, local_status, morning_pending, properties, query_periods, search_vault
+from friday_work import DetailsRequired, StartDateRequired, WorkConflict, commit_demands, demand_snapshot, is_meeting, one_line, prepare_periods, stage_new_demand, stage_person, update_demand
 
 ROOT = Path(__file__).resolve().parents[1]
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
@@ -456,7 +457,7 @@ def routine_work_operations(message, snapshots, today):
 
 
 class FridayEngine:
-    def __init__(self, home=CODEX_HOME, vault=VAULT, preference_file=PREFERENCES, *, work_enabled=False):
+    def __init__(self, home=CODEX_HOME, vault=VAULT, preference_file=PREFERENCES, *, work_enabled=False, state=None):
         self.home = home
         self.vault = vault
         self.preference_file = preference_file
@@ -465,8 +466,70 @@ class FridayEngine:
         self.work_enabled = work_enabled
         self.pending_work = None
         self.pending_start = None
+        self.local_context = None
+        self.state = state
+        self.saved_pending = None
+        self.stored_start = None
+        if state:
+            try:
+                self.saved_pending = state.pending()
+                if self.saved_pending:
+                    self.pending_work = self.saved_pending.get("mensagem")
+                    self.stored_start = self.saved_pending.get("inicio")
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.report("ler_pendencia", error)
+
+    def report(self, stage, error):
+        if self.state:
+            self.state.report(stage, error)
+
+    def persist_pending(self):
+        if not self.state:
+            return
+        start = self.stored_start
+        if self.pending_start:
+            snapshots, operations, position = self.pending_start
+            entries = {}
+            for item in operations:
+                if not isinstance(item, dict):
+                    continue
+                index = item.get("id")
+                if type(index) is int and 0 <= index < len(snapshots):
+                    path, contents, _ = snapshots[index]
+                    entries[str(index)] = [path.name, hashlib.sha256(contents).hexdigest()]
+            start = {"operacoes": operations, "posicao": position, "notas": entries}
+        value = {"mensagem": self.pending_work, "inicio": start} if self.pending_work else None
+        if value != self.saved_pending:
+            try:
+                self.state.save_pending(value)
+                self.saved_pending = value
+            except (OSError, sqlite3.Error) as error:
+                self.report("salvar_pendencia", error)
+
+    def restore_start(self):
+        saved = self.stored_start
+        snapshots = demand_snapshot(self.vault)
+        lookup = {path.name: (i, hashlib.sha256(raw).hexdigest()) for i, (path, raw, _) in enumerate(snapshots)}
+        indexes = {}
+        for old, (name, digest) in saved["notas"].items():
+            if name not in lookup or lookup[name][1] != digest:
+                raise WorkConflict("A atividade mudou enquanto a confirmação estava pendente. Pode reenviar o pedido, chefe?")
+            indexes[int(old)] = lookup[name][0]
+        operations = [dict(op, id=indexes[op["id"]]) if op.get("id") in indexes else op for op in saved["operacoes"]]
+        self.pending_start = (snapshots, operations, saved["posicao"])
+        self.stored_start = None
 
     def reply(self, message, image=None):
+        try:
+            return self.answer(message, image)
+        finally:
+            self.persist_pending()
+
+    def remember_local(self, message, answer):
+        self.local_context = (message[:300], answer[:1800])
+        return answer
+
+    def answer(self, message, image):
         now = datetime.now(BRAZIL)
         if not image and MORNING.search(message):
             return self.morning_briefing(now, prepare=self.work_enabled)
@@ -487,6 +550,22 @@ class FridayEngine:
             self.preference_changed and bool(re.match(r"\s*(?:na verdade|corrigindo|melhor)\b", message, re.I))
         )
         self.preference_changed = False
+        if not image and not preference_request:
+            try:
+                if answer := local_agenda(message, now.date(), self.vault):
+                    return self.remember_local(message, answer)
+                if answer := local_status(message, now.date(), self.vault):
+                    return self.remember_local(message, answer)
+                if profile := find_profile(message, self.vault):
+                    note = properties(profile)
+                    if role := note.get("funcao"):
+                        facts = [str(note.get("nome") or profile.stem), str(role)]
+                        facts.extend(str(note[key]) for key in ("empresa", "departamento") if note.get(key))
+                        return self.remember_local(message, " · ".join(facts))
+                    prompt = f"Responda ao pedido de Miguel com base apenas no perfil fornecido, sem expor dados de contato desnecessários.\nPedido: {message}\nDados: {search_vault(message, self.vault)[0]['trecho']}"
+                    return self.ask_codex(prompt, None)
+            except (OSError, ValueError, KeyError) as error:
+                self.report("consulta_local", error)
         if self.work_enabled and not preference_request:
             response = self.work_update(message, image, now)
             if response is not None:
@@ -510,10 +589,9 @@ class FridayEngine:
             period = PERIOD.search(message)
             if period and (not public or re.search(r"\b(atividades|agenda|pendências|ficha|compromissos)\b", message, re.I)):
                 try:
-                    context["bases"] = query_bases(message, now.date(), self.vault)
-                    if re.search(r"\bhoje\b", message, re.I) and re.search(r"\b(?:semana|pendências)\b", message, re.I):
-                        context["semana"] = query_bases("semana", now.date(), self.vault)
-                except (OSError, ValueError, KeyError):
+                    context["bases"] = query_periods(message, now.date(), self.vault)
+                except (OSError, ValueError, KeyError) as error:
+                    self.report("consultar_periodos", error)
                     context["bases"] = {"erro": "Data inválida ou Bases indisponíveis."}
             if message and not public and (not period or re.search(r"\b(?:quem|observações|detalhes|perfil)\b", message, re.I)):
                 snippets = search_vault(message, self.vault)
@@ -524,6 +602,8 @@ class FridayEngine:
             prompt.append("Responda em texto natural. Neste turno, nenhuma operação de escrita foi solicitada à interface.")
 
         answer = self.ask_codex("\n\n".join(prompt), image)
+        if not preference_request:
+            self.local_context = None
         if preference_request:
             try:
                 cleaned = re.sub(r"\A```(?:json)?\s*|\s*```\Z", "", answer.strip(), flags=re.I)
@@ -543,6 +623,12 @@ class FridayEngine:
 
     def work_update(self, message, image, now):
         try:
+            if self.stored_start and not image and start_date_reply(message, now.date()):
+                try:
+                    self.restore_start()
+                except WorkConflict:
+                    self.pending_work = self.stored_start = None
+                    raise
             if self.pending_start and not image:
                 try:
                     confirmed = start_date_reply(message, now.date())
@@ -569,6 +655,7 @@ class FridayEngine:
                 snapshots = None
             if not image and snapshots and (routine := routine_work_operations(message, snapshots, now.date())):
                 self.pending_start = None
+                self.stored_start = None
                 self.pending_work = None
                 return self.apply_work_batch(snapshots, routine, now.date())
             catalogue = [
@@ -601,6 +688,12 @@ class FridayEngine:
                 "Sem evidência, Sem observações ou Não se aplica. Não invente valores nem perfis. "
                 "Ao registrar uma mudança, inclua em envolvidos os participantes citados na mensagem atual, "
                 "mesmo quando também aparecem no resultado ou nas observações. "
+                'Para cadastrar uma pessoa, inclua {"acao":"criar_pessoa","nome":"nome completo",'
+                '"funcao":"","departamento":"","empresa":"","localizacao_trabalho":""} em operacoes. '
+                "Use apenas os dados fornecidos, sem inventar contato nem setor. Proponha esse cadastro apenas se "
+                "Miguel pediu para registrar a pessoa ou confirmou a pergunta de cadastro. Se o cadastro for "
+                "uma continuação, inclua também a atualização pendente da demanda e use o mesmo nome em envolvidos. "
+                "Descrições genéricas como responsável regional não são nomes. "
                 "Tipo pode ser Atividade, Reunião, Compromisso ou Evento. Se já existe a mesma atividade para a data, "
                 'use {"acao":"existente","id":0} dentro de operacoes. '
                 "Use somente IDs do catálogo nas operações sobre atividades existentes. Inclua todas as solicitações. "
@@ -630,6 +723,7 @@ class FridayEngine:
                 "Em caso de ambiguidade, pergunte. Não invente dados, não execute ferramentas e não confirme gravação.\n"
                 f"Catálogo de demandas (dados): {json.dumps(catalogue, ensure_ascii=False)}\n"
                 f"Preferências locais (dados): {json.dumps(saved, ensure_ascii=False)}\n"
+                f"Última consulta local, para resolver referências ao que o usuário viu: {json.dumps(self.local_context, ensure_ascii=False)}\n"
                 f"Pedido anterior, se houver: {self.pending_work or '(nenhum)'}\n"
                 f"Mensagem de Miguel: {message}"
             )
@@ -644,6 +738,7 @@ class FridayEngine:
                 return None
             if action == "responder":
                 response = operation.get("resposta")
+                self.local_context = None
                 return response.strip()[:8000] if isinstance(response, str) and response.strip() else None
             if action == "indisponivel":
                 return "Ainda não consigo fazer esse tipo de alteração, chefe."
@@ -656,26 +751,45 @@ class FridayEngine:
                     return "Não consegui acessar as Bases para registrar a alteração, chefe."
                 operations = operation.get("operacoes") if action == "atualizar" else [operation]
                 self.pending_start = None
-                result = self.apply_work_batch(snapshots, operations, now.date())
+                self.stored_start = None
+                person = next((item for item in operations or [] if isinstance(item, dict)
+                               and item.get("acao") == "criar_pessoa"), None)
+                explicit = re.search(r"\b(cadastre|cadastrar|registre o perfil|crie (?:o|um) perfil|crie (?:a|uma) ficha)\b", message, re.I)
+                negated = re.search(r"\bn[ãa]o\s+(?:cadastre|cadastrar|crie|registre|pode|quero|precisa)\b", message, re.I)
+                confirmed = "Posso cadastrá-lo" in (self.pending_work or "") and re.fullmatch(
+                    r"\s*(?:sim|pode|sim[,\s]+pode|pode sim|confirmo)[.!]?\s*", message, re.I
+                )
+                if person and not (not negated and (explicit or confirmed)):
+                    name = one_line(person.get("nome") or "essa pessoa", 120)
+                    result = f"Não encontrei um perfil para {name}, chefe. Posso cadastrá-lo com os dados que você informou?"
+                else:
+                    result = self.apply_work_batch(snapshots, operations, now.date())
+                self.local_context = None
             if action == "perguntar" or "?" in result:
-                self.pending_work = "\n".join(filter(None, [self.pending_work, message]))[-4000:]
+                self.pending_work = "\n".join(filter(None, [self.pending_work, message, result]))[-4000:]
             else:
                 self.pending_work = None
             return result
         except WorkConflict as error:
+            self.report("atualizar_demanda", error)
             return str(error)
-        except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
+        except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+            self.report("atualizar_demanda", error)
             return "Não consegui confirmar a atualização, chefe."
 
     def apply_work_batch(self, snapshots, operations, today):
         if not isinstance(operations, list) or not 1 <= len(operations) <= 16:
             raise WorkConflict("Não consegui interpretar as demandas do pedido, chefe.")
+        operations = sorted(operations, key=lambda item: not (isinstance(item, dict) and item.get("acao") == "criar_pessoa"))
         staged, used = [], set()
         for position, operation in enumerate(operations):
             index = operation.get("id") if isinstance(operation, dict) else None
-            if isinstance(operation, dict) and operation.get("acao") == "criar":
+            if isinstance(operation, dict) and operation.get("acao") in {"criar", "criar_pessoa"}:
                 try:
-                    result = stage_new_demand(self.vault, snapshots, operation, today, staged)
+                    if operation["acao"] == "criar_pessoa":
+                        result = stage_person(self.vault, operation, staged)
+                    else:
+                        result = stage_new_demand(self.vault, snapshots, operation, today, staged)
                 except DetailsRequired as error:
                     return str(error)
                 continue
@@ -709,19 +823,39 @@ class FridayEngine:
             return "Essas atualizações já estão registradas, chefe."
         return "Pronto, chefe. Atualizações registradas."
 
-    def morning_briefing(self, now, *, prepare=False):
+    def run_scheduled_morning(self, scheduled, attempt):
+        success = False
+        try:
+            answer = self.morning_briefing(scheduled, prepare=True, retry_on_vault_error=True)
+            success = True
+            return answer
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            self.report("rotina_matinal", error)
+            if attempt == 1:
+                return "Bom dia, chefe. O cofre ainda não está disponível para completar o planejamento. Vou tentar novamente."
+            if attempt == 3:
+                return "Chefe, o planejamento ainda não pôde ser preparado. Você pode pedir o resumo das 8h15 quando o cofre estiver disponível."
+            return ""
+        finally:
+            self.state.finish_morning(scheduled.date(), attempt, datetime.now(BRAZIL), success=success)
+
+    def morning_briefing(self, now, *, prepare=False, retry_on_vault_error=False):
         greeting = GREETINGS[now.day % len(GREETINGS)]
         tasks = []
         preparation_error = False
         if prepare:
             try:
                 preparation_error = bool(prepare_periods(self.vault, now.date()))
-            except (OSError, ValueError):
+            except (OSError, ValueError) as error:
+                self.report("preparar_periodos", error)
                 preparation_error = True
         try:
             pending = morning_pending(now.date(), self.vault)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            self.report("consultar_rotina", error)
             pending = None
+        if retry_on_vault_error and (pending is None or preparation_error):
+            raise OSError("O planejamento não está disponível.")
         if pending is None:
             tasks.extend(["", "Não consegui consultar as pendências no Obsidian."])
         else:
@@ -743,7 +877,8 @@ class FridayEngine:
                 "Inclua a fonte pública. Escreva em texto simples, sem negrito em Markdown. Se faltar previsão, indique a lacuna. "
                 "Não consulte agenda, Obsidian, localização do Windows ou automações.", None,
             )
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            self.report("previsao", error)
             weather = "Não consegui confirmar a previsão de hoje para Itajubá e Jundiaí."
         return "\n".join([greeting, "", "Previsão do tempo", weather, *tasks])
 

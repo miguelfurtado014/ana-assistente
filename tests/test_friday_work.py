@@ -10,8 +10,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Scripts"))
 
 from friday_engine import BRAZIL, FridayEngine, get_usage, record_turn_usage, start_date_reply
-from friday_vault import properties, query_bases, read_note
-from friday_work import OPERATIONAL, WorkConflict, claim_morning, claim_windows_morning, demand_snapshot, prepare_periods, update_demand
+from friday_state import StateStore
+from friday_vault import find_periods, properties, query_bases, read_note
+from friday_work import OPERATIONAL, WorkConflict, demand_snapshot, prepare_periods, update_demand
 
 DAY = date(2026, 12, 8)
 
@@ -207,22 +208,95 @@ class WorkTests(unittest.TestCase):
                              for row in query_bases("2026-12-12", DAY, self.vault)["atividades"]))
 
     def test_automatic_claim_once_across_instances(self):
-        state = self.vault / ".friday-rotina"
+        state = StateStore(self.vault / "estado.sqlite3")
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
-        self.assertFalse(claim_morning(state, now - timedelta(minutes=1)))
+        self.assertIsNone(state.claim_morning(now - timedelta(minutes=1)))
         with ThreadPoolExecutor(max_workers=4) as workers:
-            claims = list(workers.map(lambda _: claim_morning(state, now), range(8)))
-        self.assertEqual(claims.count(True), 1)
-        self.assertTrue(claim_morning(state, now + timedelta(days=1)))
+            claims = list(workers.map(lambda _: state.claim_morning(now, due=True), range(8)))
+        self.assertEqual(claims.count(1), 1)
+        self.assertEqual(state.claim_morning(now + timedelta(days=1), due=True), 1)
 
-    @unittest.skipUnless(sys.platform == "win32", "Arquivo compartilhado com o agendador do Windows")
-    def test_production_claim_reads_legacy_ledger(self):
-        ledger = self.vault / "UltimaRotina.txt"
-        ledger.write_bytes(b"2026-12-07")
-        self.assertFalse(claim_windows_morning(ledger, DAY - timedelta(days=1)))
-        self.assertTrue(claim_windows_morning(ledger, DAY))
-        self.assertFalse(claim_windows_morning(ledger, DAY))
-        self.assertEqual(ledger.read_text(), "2026-12-08")
+    def test_scheduled_run_retries_when_vault_is_unavailable(self):
+        state = StateStore(self.vault / "estado.sqlite3")
+        engine = FridayEngine(vault=self.vault, state=state)
+        now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
+        self.assertIsNone(state.claim_morning(now, due=True, legacy_done=True))
+        self.assertEqual(state.claim_morning(now, due=True), 1)
+        with patch("friday_engine.datetime") as clock, patch.object(engine, "morning_briefing") as routine:
+            clock.now.return_value = now
+            routine.side_effect = [OSError(), "Bom dia, chefe."]
+            self.assertIn("tentar novamente", engine.run_scheduled_morning(now, 1))
+            self.assertIsNone(state.claim_morning(now + timedelta(minutes=4)))
+            later = now + timedelta(minutes=5)
+            self.assertEqual(state.claim_morning(later), 2)
+            clock.now.return_value = later
+            self.assertEqual(engine.run_scheduled_morning(later, 2), "Bom dia, chefe.")
+        self.assertIsNone(state.claim_morning(now + timedelta(hours=1)))
+
+    def test_yaml_block_properties_are_read_and_replaced_without_fragments(self):
+        original = self.note.read_bytes()
+        source = original.replace(b'responsaveis: ["[[Miguel]]"]\r\n',
+            b"responsaveis:\r\n  - '[[Miguel]]'\r\n# preservar comentario\r\n")
+        source = source.replace(b'observacoes: "Preservar [[Projeto]]"\r\n',
+            b"observacoes: |\r\n  linha antiga\r\n  outra linha\r\n")
+        self.note.write_bytes(source)
+        self.assertEqual(properties(self.note)["responsaveis"], ["[[Miguel]]"])
+        self.update(acao="editar", campos={"observacoes": "Registro atualizado"})
+        updated = self.note.read_bytes()
+        self.assertIn(b"# preservar comentario\r\n", updated)
+        self.assertNotIn(b"linha antiga", updated)
+        self.assertEqual(properties(self.note)["observacoes"], "Registro atualizado")
+        self.assertEqual(properties(self.note)["periodos"], ["2026-W50", "2026-12-08"])
+
+    def test_multi_period_agenda_is_local(self):
+        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
+        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+            clock.now.return_value = now
+            result = engine.reply("O que tenho hoje e semana passada?")
+            self.assertIn("Hoje — 08/12", result)
+            self.assertIn("Semana 2026-W49", result)
+            model.assert_not_called()
+        self.assertEqual([p for p,_ in find_periods("16/11 e 17/11/2026", DAY)], ["2026-11-16", "2026-11-17"])
+        self.assertEqual(len(find_periods("de 16/11 a 18/11", DAY)), 3)
+
+    def test_pending_start_resumes_after_reopening(self):
+        state = StateStore(self.vault / "estado.sqlite3")
+        engine = FridayEngine(vault=self.vault, state=state, work_enabled=True)
+        now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
+        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+            clock.now.return_value = now
+            model.return_value = '{"acao":"concluir","id":0,"resultado":"Arquivo entregue"}'
+            self.assertIn("data real de início", engine.reply("Concluí a demanda."))
+            reopened = FridayEngine(vault=self.vault, state=state, work_enabled=True)
+            with patch.object(reopened, "ask_codex") as reopened_model:
+                self.assertIn("Atualização registrada", reopened.reply("Hoje mesmo."))
+                reopened_model.assert_not_called()
+        self.assertIsNone(state.pending())
+        self.assertEqual(properties(self.note)["situacao"], "Concluída")
+
+    def test_confirmed_new_profile_is_linked_to_pending_demand(self):
+        self.update(acao="iniciar")
+        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
+        update = {"acao": "aguardar", "id": 0, "envolvidos": ["Vinícius Exemplo"]}
+        create = {"acao": "criar_pessoa", "nome": "Vinícius Exemplo", "funcao": "Técnico"}
+        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+            clock.now.return_value = now
+            model.side_effect = [json.dumps(update), json.dumps({"acao":"atualizar","operacoes":[update,create]})]
+            self.assertIn("Posso cadastrá-lo", engine.reply("Estou aguardando o técnico Vinícius Exemplo."))
+            self.assertEqual(properties(self.note)["situacao"], "Em andamento")
+            self.assertIn("Atualizações registradas", engine.reply("Sim, pode."))
+        profile = self.vault / "04 - Pessoas" / "A confirmar" / "Vinícius Exemplo.md"
+        self.assertEqual(properties(profile)["funcao"], "Técnico")
+        self.assertEqual(properties(self.note)["situacao"], "Aguardando terceiros")
+        self.assertIn("[[04 - Pessoas/A confirmar/Vinícius Exemplo|Vinícius Exemplo]]", properties(self.note)["responsaveis"])
+
+    def test_reported_name_alone_does_not_create_a_profile(self):
+        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        with patch.object(engine, "ask_codex", return_value='{"acao":"criar_pessoa","nome":"Pessoa Exemplo"}'):
+            self.assertIn("Posso cadastrá-lo", engine.reply("O nome dele é Pessoa Exemplo."))
+        self.assertFalse((self.vault / "04 - Pessoas").exists())
 
     def test_manual_briefing_prepares_test_vault_and_keeps_weather_first(self):
         department = self.vault / "10 - Suporte SICAR" / "01 - Departamentos" / "CS.md"
