@@ -24,3 +24,5 @@ python -B Scripts/Friday.pyw --verificar-janela
 ```
 
 Os testes usam notas temporárias e um modelo simulado. Os atalhos e o Agendador do Windows são configurações locais.
+
+As instruções usadas pela janela ficam em [Scripts/Friday.Instrucoes.md](Scripts/Friday.Instrucoes.md). Elas acompanham o código do aplicativo. A janela usa a autenticação existente do Codex para conversar com o modelo.

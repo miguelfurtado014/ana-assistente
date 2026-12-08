@@ -10,7 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Scripts"))
 
 from friday_engine import BRAZIL, FridayEngine, get_usage, record_turn_usage, start_date_reply
-from friday_vault import properties, read_note
+from friday_vault import properties, query_bases, read_note
 from friday_work import OPERATIONAL, WorkConflict, claim_morning, claim_windows_morning, demand_snapshot, prepare_periods, update_demand
 
 DAY = date(2026, 12, 8)
@@ -183,6 +183,12 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(properties(future_fup)["situacao"], "Planejada")
 
     def test_prepares_eight_dates_without_duplicates_and_keeps_cancellation(self):
+        department = self.vault / "10 - Suporte SICAR" / "01 - Departamentos" / "CS.md"
+        department.parent.mkdir(parents=True)
+        department.write_text("# CS\n", encoding="utf-8")
+        profile = self.vault / "04 - Pessoas" / "CS" / "Porfírio.md"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("# Porfírio\n", encoding="utf-8")
         folder = self.vault / OPERATIONAL / "Diário"
         folder.mkdir()
         cancelled = folder / "2026-12-08.md"
@@ -192,9 +198,13 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(prepare_periods(self.vault, DAY), [])
         self.assertEqual(len(list(folder.glob("*.md"))), 8)
         self.assertEqual(read_note(cancelled), original)
-        self.assertEqual(read_note(folder / "2026-12-11.md").count("Daily do time de CS"), 1)
-        self.assertEqual(read_note(folder / "2026-12-11.md").count("Porfírio"), 1)
-        self.assertNotIn("Daily", read_note(folder / "2026-12-12.md"))
+        friday = [row for row in query_bases("2026-12-11", DAY, self.vault)["atividades"]
+                  if row.get("data") == "2026-12-11"]
+        self.assertEqual(sum(row["atividade"] == "Daily do time de CS" for row in friday), 1)
+        self.assertEqual(sum("Porfírio" in row["atividade"] for row in friday), 1)
+        self.assertNotIn("## Afazeres", read_note(folder / "2026-12-11.md"))
+        self.assertFalse(any(row.get("data") == "2026-12-12"
+                             for row in query_bases("2026-12-12", DAY, self.vault)["atividades"]))
 
     def test_automatic_claim_once_across_instances(self):
         state = self.vault / ".friday-rotina"
@@ -215,6 +225,12 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(ledger.read_text(), "2026-12-08")
 
     def test_manual_briefing_prepares_test_vault_and_keeps_weather_first(self):
+        department = self.vault / "10 - Suporte SICAR" / "01 - Departamentos" / "CS.md"
+        department.parent.mkdir(parents=True)
+        department.write_text("# CS\n", encoding="utf-8")
+        profile = self.vault / "04 - Pessoas" / "CS" / "Porfírio.md"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("# Porfírio\n", encoding="utf-8")
         engine = FridayEngine(vault=self.vault, work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
         with patch("friday_engine.datetime") as clock, patch.object(
@@ -238,6 +254,133 @@ class WorkTests(unittest.TestCase):
             tomorrow = get_usage(home=self.vault, now=now + timedelta(minutes=1))
         self.assertEqual((today.total, today.cached, today.records), (14, 6, 1))
         self.assertEqual(tomorrow.records, 0)
+
+    def test_create_activity_appears_in_both_periods_and_is_idempotent(self):
+        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
+        profiles = self.vault / "04 - Pessoas" / "Equipe"
+        profiles.mkdir(parents=True)
+        (profiles / "Pessoa Exemplo.md").write_text("# Pessoa Exemplo\n", encoding="utf-8")
+        operation = {"acao": "atualizar", "operacoes": [
+            {"acao": "criar", "atividade": "Coleta de oscilografias para o time de teste", "data": DAY.isoformat()},
+        ]}
+        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+            clock.now.return_value = now
+            model.return_value = json.dumps(operation)
+            self.assertIn("pode confirmar", engine.reply("Insira uma coleta nas atividades de hoje."))
+            self.assertFalse(list((self.vault / OPERATIONAL / "Demandas").glob("Atividade-*.md")))
+            operation["operacoes"][0].update(
+                projeto_area="Teste", responsaveis=["Pessoa inexistente"], prazo="A definir",
+                evidencia="Sem evidência", observacoes="Sem observações",
+            )
+            model.return_value = json.dumps(operation)
+            self.assertIn("não encontrei um perfil", engine.reply("Os detalhes estão completos."))
+            self.assertFalse(list((self.vault / OPERATIONAL / "Demandas").glob("Atividade-*.md")))
+            operation["operacoes"][0]["responsaveis"] = ["Pessoa"]
+            model.return_value = json.dumps(operation)
+            self.assertIn("Atividade registrada", engine.reply("Insira uma coleta nas atividades de hoje."))
+            self.assertIn("já está registrada", engine.reply("Pois inclua a coleta nas atividades de hoje."))
+        folder = self.vault / OPERATIONAL / "Demandas"
+        created, = folder.glob("Atividade-*.md")
+        note = properties(created)
+        self.assertEqual(note["situacao"], "Planejada")
+        self.assertEqual(note["periodos"], ["2026-12-08", "2026-W50"])
+        self.assertFalse(note["inicio"] or note["hora"])
+        self.assertEqual(note["prazo"], "A definir")
+        self.assertEqual(note["responsaveis"], ["[[04 - Pessoas/Equipe/Pessoa Exemplo|Pessoa Exemplo]]"])
+        for period in ("hoje", "2026-W50"):
+            self.assertIn(note["identificador"], {row["identificador"] for row in query_bases(period, DAY, self.vault)["atividades"]})
+        self.assertIn("Atividades.base", read_note(self.vault / OPERATIONAL / "Diário" / "2026-12-08.md"))
+
+    def test_declarative_status_enters_write_route(self):
+        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
+        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+            clock.now.return_value = now
+            model.return_value = '{"acao":"atualizar","operacoes":[{"acao":"iniciar","id":0}]}'
+            self.assertIn("Atualização registrada", engine.reply("Demanda de teste iniciada"))
+            self.assertIn("Catálogo de demandas", model.call_args.args[0])
+        self.assertEqual(properties(self.note)["situacao"], "Em andamento")
+
+    def test_edits_schedule_and_details_without_changing_status(self):
+        changes = {"data": "2026-12-09", "hora": "14:30", "prazo": "2026-12-10", "observacoes": "Confirmada"}
+        self.assertIn("Atualização registrada", self.update(acao="editar", campos=changes))
+        self.assertIn("já está registrada", self.update(acao="editar", campos=changes))
+        note = properties(self.note)
+        for key, value in changes.items():
+            self.assertEqual(note[key], value)
+        self.assertEqual(note["situacao"], "Planejada")
+        self.assertNotIn("2026-12-08", note["periodos"])
+        self.assertIn("2026-12-09", note["periodos"])
+
+    def test_undated_weekly_meeting_closes_today_without_model(self):
+        meeting = "Reunião semanal do time de CS".encode()
+        raw = self.note.read_bytes().replace(b"Demanda de teste F.R.I.D.A.Y", meeting)
+        self.note.write_bytes(raw)
+        other = self.note.with_name("Reuniao posterior.md")
+        other.write_bytes(raw.replace(b"2026-12-08", b"2026-12-09"))
+        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        now = datetime(2026, 12, 8, 15, 0, tzinfo=BRAZIL)
+        with patch("friday_engine.datetime") as clock, patch.object(
+            engine, "ask_codex", side_effect=AssertionError("Reunião inequívoca deve ser encerrada localmente.")
+        ):
+            clock.now.return_value = now
+            self.assertIn("Atualização registrada", engine.reply("Reuniao semanal encerrada"))
+            self.assertIn("já está registrada", engine.reply("Reunião semanal encerrada"))
+        self.assertEqual(properties(self.note)["situacao"], "Concluída")
+        self.assertEqual(properties(other)["situacao"], "Planejada")
+
+    def test_understands_update_without_command_words(self):
+        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        now = datetime(2026, 12, 8, 15, 0, tzinfo=BRAZIL)
+        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+            clock.now.return_value = now
+            model.return_value = '{"acao":"atualizar","operacoes":[{"acao":"iniciar","id":0}]}'
+            self.assertIn("Atualização registrada", engine.reply("Já estou mexendo na demanda de teste."))
+            self.assertEqual(model.call_count, 1)
+        self.assertEqual(properties(self.note)["situacao"], "Em andamento")
+
+    def test_consultation_and_uncertainty_do_not_write(self):
+        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        before = self.note.read_bytes()
+        with patch.object(engine, "ask_codex") as model:
+            model.side_effect = [
+                '{"acao":"consultar"}',
+                "A demanda está planejada.",
+                '{"acao":"perguntar","pergunta":"Qual demanda, chefe?"}',
+            ]
+            self.assertEqual(engine.reply("Como está a demanda de teste?"), "A demanda está planejada.")
+            self.assertEqual(engine.reply("Já comecei aquela outra."), "Qual demanda, chefe?")
+            self.assertEqual(model.call_count, 3)
+        self.assertEqual(self.note.read_bytes(), before)
+
+    def test_image_only_does_not_authorize_a_change(self):
+        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        before = self.note.read_bytes()
+        with patch.object(engine, "ask_codex", return_value='{"acao":"iniciar","id":0}'):
+            self.assertIn("O que você quer", engine.reply("", self.vault / "captura.png"))
+        self.assertEqual(self.note.read_bytes(), before)
+
+    def test_window_uses_bundled_instructions_even_with_invalid_global_agent(self):
+        home = self.vault / "codex"
+        (home / "agents").mkdir(parents=True)
+        (home / "agents" / "friday.toml").write_text("CONFIGURACAO GLOBAL INVALIDA", encoding="utf-8")
+        engine = FridayEngine(home=home, work_enabled=True)
+        events = "\n".join(json.dumps(event) for event in (
+            {"type": "thread.started", "thread_id": "teste"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Tudo certo, chefe."}},
+            {"type": "turn.completed"},
+        ))
+        with patch("friday_engine.codex_path", return_value="codex.exe"), patch("friday_engine.subprocess.run") as run:
+            run.return_value.stdout = events
+            run.return_value.returncode = 0
+            self.assertEqual(engine.ask_codex("Olá", None), "Tudo certo, chefe.")
+        command = run.call_args.args[0]
+        config = next(argument for argument in command if argument.startswith("developer_instructions="))
+        prompt = json.loads(config.removeprefix("developer_instructions="))
+        self.assertIn("F.R.I.D.A.Y na interface Python", prompt)
+        self.assertIn("agents.enabled=false", command)
+        self.assertNotIn("CONFIGURACAO GLOBAL INVALIDA", prompt)
 
 
 if __name__ == "__main__":
