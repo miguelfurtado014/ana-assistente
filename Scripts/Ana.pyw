@@ -18,6 +18,8 @@ from friday_state import StateStore, state_path
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "Assets"
+PORTRAIT = ASSETS / "Ana.png"
+ICON = ASSETS / "Ana.ico"
 BACKGROUND = "#110d16"
 PANEL = "#1d1725"
 TEXT = "#f5ebf6"
@@ -78,7 +80,7 @@ class FridayWindow:
         root.configure(bg=BACKGROUND)
         scale = root.winfo_fpixels("1i") / 96
         if sys.platform == "win32":
-            root.iconbitmap(default=str(ASSETS / "Friday.ico"))
+            root.iconbitmap(default=str(ICON))
 
         body = tk.Frame(root, bg=BACKGROUND, padx=18, pady=18)
         body.pack(fill=tk.BOTH, expand=True)
@@ -89,7 +91,7 @@ class FridayWindow:
         self.header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         self.header.columnconfigure(2, weight=1)
         avatar_size = round(64 * scale)
-        with Image.open(ASSETS / "Friday.png") as source:
+        with Image.open(PORTRAIT) as source:
             avatar = source.convert("RGBA").resize((avatar_size, avatar_size), Image.Resampling.LANCZOS)
         self.avatar = ImageTk.PhotoImage(avatar, master=root)
         tk.Label(self.header, image=self.avatar, bg=BACKGROUND).grid(row=0, column=0, padx=(0, 12))
@@ -311,9 +313,9 @@ class FridayWindow:
                 indicator.show_remaining(value)
                 assert indicator.percent.cget("text") == expected
                 assert indicator.ring_image.width() == indicator.ring_size
-        self.set_image(ASSETS / "Friday.png")
+        self.set_image(PORTRAIT)
         self.root.update()
-        assert self.attachment_label.cget("text") == "Friday.png" and self.attachment_row.winfo_ismapped()
+        assert self.attachment_label.cget("text") == PORTRAIT.name and self.attachment_row.winfo_ismapped()
         self.clear_image()
         self.root.update()
         assert self.attachment is None and not self.attachment_row.winfo_ismapped()
