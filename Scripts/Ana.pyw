@@ -1,4 +1,4 @@
-"""Janela Python da F.R.I.D.A.Y."""
+"""Janela Python da A.N.A."""
 
 import argparse
 import ctypes
@@ -12,7 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 from PIL import Image, ImageDraw, ImageTk
-from friday_engine import BRAZIL, FridayEngine, Usage, get_display_usage, quota_remaining, usage_message
+from friday_engine import APP_NAME, BRAZIL, FridayEngine, Usage, get_display_usage, quota_remaining, usage_message
 from friday_vault import VAULT
 from friday_state import StateStore, state_path
 
@@ -72,7 +72,7 @@ class FridayWindow:
         self.usage_job = None
         self.usage = Usage()
         self.usage_details_requested = False
-        root.title("F.R.I.D.A.Y · Python" if test_vault is None else "F.R.I.D.A.Y · Python · Cofre de teste")
+        root.title(f"{APP_NAME} · Python" if test_vault is None else f"{APP_NAME} · Python · Cofre de teste")
         root.geometry("760x560")
         root.minsize(490, 340)
         root.configure(bg=BACKGROUND)
@@ -94,7 +94,7 @@ class FridayWindow:
         self.avatar = ImageTk.PhotoImage(avatar, master=root)
         tk.Label(self.header, image=self.avatar, bg=BACKGROUND).grid(row=0, column=0, padx=(0, 12))
         tk.Label(
-            self.header, text="F.R.I.D.A.Y", bg=BACKGROUND, fg=PINK,
+            self.header, text=APP_NAME, bg=BACKGROUND, fg=PINK,
             font=("Consolas", 20, "bold"),
         ).grid(row=0, column=1, sticky="w")
         self.quotas = []
@@ -218,7 +218,7 @@ class FridayWindow:
             answer = "A consulta foi interrompida, chefe."
         self.reply_job = None
         if answer:
-            self.add_message("F.R.I.D.A.Y", answer, "assistente")
+            self.add_message(APP_NAME, answer, "assistente")
         self.send_button.configure(state="normal", text="➤ Enviar")
         self.entry.focus_set()
         self.refresh_usage()
@@ -273,11 +273,11 @@ class FridayWindow:
             lines.append(f"{source}: {self.usage.observed:%d/%m %H:%M}")
         if not self.usage.live:
             lines.append("A consulta atual da cota está indisponível.")
-        messagebox.showinfo("Uso da F.R.I.D.A.Y", "\n".join(lines) + "\n\n" + usage_message(self.usage), parent=self.root)
+        messagebox.showinfo(f"Uso da {APP_NAME}", "\n".join(lines) + "\n\n" + usage_message(self.usage), parent=self.root)
 
     def close(self):
         if self.reply_job is not None:
-            messagebox.showinfo("F.R.I.D.A.Y", "Aguarde a resposta para fechar a conversa.", parent=self.root)
+            messagebox.showinfo(APP_NAME, "Aguarde a resposta para fechar a conversa.", parent=self.root)
             return
         self.worker.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()

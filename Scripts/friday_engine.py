@@ -26,7 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 PREFERENCES = ROOT / "Scripts" / "Friday.Preferencias.json"
 BRAZIL = ZoneInfo("America/Sao_Paulo")
-MARKER = "Você é F.R.I.D.A.Y, a assistente principal desta sessão."
+APP_NAME = "A.N.A."
+APP_EXPANSION = "Assistente de Notas e Agenda"
+MARKER = f"Você é {APP_NAME}, a assistente principal desta sessão."
+ROLLUP_MARKERS = (MARKER, "Você é F.R.I.D.A.Y, a assistente principal desta sessão.")
 UI_MARKER = "Nesta interface, use o JSON local"
 JOURNAL_MARKER = "Contabilização diária pela interface Python."
 PERIOD = re.compile(
@@ -166,7 +169,7 @@ def read_windows_location():
 
 
 def instructions():
-    app_instructions = Path(__file__).with_name("Friday.Instrucoes.md").read_text(encoding="utf-8").strip()
+    app_instructions = Path(__file__).with_name("Ana.Instrucoes.md").read_text(encoding="utf-8").strip()
     return f"""{MARKER} Responda diretamente em português brasileiro.
 {app_instructions}
 
@@ -254,7 +257,7 @@ def get_usage(home=CODEX_HOME, root=ROOT, now=None):
                 journaled = False
                 previous = None
                 for line in stream:
-                    if not identified and MARKER not in line:
+                    if not identified and not any(marker in line for marker in ROLLUP_MARKERS):
                         continue
                     if identified and '"token_count"' not in line:
                         continue
@@ -267,7 +270,7 @@ def get_usage(home=CODEX_HOME, root=ROOT, now=None):
                         text = next((
                             item["text"] for item in payload.get("content", [])
                             if event.get("type") == "response_item" and payload.get("role") == "developer"
-                            and item.get("text", "").startswith(MARKER) and UI_MARKER in item["text"]
+                            and item.get("text", "").startswith(ROLLUP_MARKERS) and UI_MARKER in item["text"]
                         ), "")
                         identified = bool(text)
                         journaled = JOURNAL_MARKER in text
@@ -341,7 +344,7 @@ def read_account_limits(home=CODEX_HOME):
         reader.start()
         try:
             send({"id": 1, "method": "initialize", "params": {
-                "clientInfo": {"name": "friday", "title": "F.R.I.D.A.Y", "version": "1.0"},
+                "clientInfo": {"name": "ana", "title": APP_NAME, "version": "0.3.0"},
             }})
             response(1)
             send({"method": "initialized"})
@@ -386,7 +389,7 @@ def quota_remaining(window, now):
 
 def usage_message(usage):
     if not usage.records:
-        return "Não encontrei consumo registrado hoje para a F.R.I.D.A.Y neste computador."
+        return f"Não encontrei consumo registrado hoje para a {APP_NAME} neste computador."
     def number(value):
         return f"{value:,}".replace(",", ".")
     return (
@@ -539,12 +542,17 @@ class FridayEngine:
             data = preferences(self.preference_file)
             return "\n".join(f"• {key} — {value}" for key, value in data.items()) or "Você ainda não tem preferências salvas."
         if not image and (greeting := re.fullmatch(
-            r"\s*(friday|f\.r\.i\.d\.a\.y|oi|olá|bom dia|boa tarde|boa noite)[!.?]*\s*", message, re.I
+            r"\s*(ana|a\.n\.a|friday|f\.r\.i\.d\.a\.y|oi|olá|bom dia|boa tarde|boa noite)[!.?]*\s*", message, re.I
         )):
             salutation = greeting[1].casefold()
             if salutation in {"bom dia", "boa tarde", "boa noite"}:
                 return f"{salutation.capitalize()}, chefe. Em que posso ajudar?"
             return "Estou aqui, chefe. Em que posso ajudar?"
+        if not image and re.fullmatch(
+            r"\s*(?:o que significa (?:a sigla )?(?:ana|a\.n\.a)|qual (?:é )?o significado da sigla)[!.?]*\s*",
+            message, re.I,
+        ):
+            return f"Sou {APP_NAME}, chefe. A sigla significa {APP_EXPANSION}."
 
         preference_request = bool(PREFERENCE_REQUEST.search(message)) or (
             self.preference_changed and bool(re.match(r"\s*(?:na verdade|corrigindo|melhor)\b", message, re.I))

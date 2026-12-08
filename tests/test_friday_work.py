@@ -298,6 +298,13 @@ class WorkTests(unittest.TestCase):
             self.assertIn("Posso cadastrá-lo", engine.reply("O nome dele é Pessoa Exemplo."))
         self.assertFalse((self.vault / "04 - Pessoas").exists())
 
+    def test_ana_and_legacy_name_greet_without_model(self):
+        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        with patch.object(engine, "ask_codex", side_effect=AssertionError("A saudação é local.")):
+            for name in ("Ana?", "A.N.A.", "Friday?", "F.R.I.D.A.Y"):
+                self.assertIn("chefe", engine.reply(name))
+            self.assertIn("Assistente de Notas e Agenda", engine.reply("O que significa A.N.A.?"))
+
     def test_manual_briefing_prepares_test_vault_and_keeps_weather_first(self):
         department = self.vault / "10 - Suporte SICAR" / "01 - Departamentos" / "CS.md"
         department.parent.mkdir(parents=True)
@@ -452,7 +459,7 @@ class WorkTests(unittest.TestCase):
         command = run.call_args.args[0]
         config = next(argument for argument in command if argument.startswith("developer_instructions="))
         prompt = json.loads(config.removeprefix("developer_instructions="))
-        self.assertIn("F.R.I.D.A.Y na interface Python", prompt)
+        self.assertIn("A.N.A. na interface Python", prompt)
         self.assertIn("agents.enabled=false", command)
         self.assertNotIn("CONFIGURACAO GLOBAL INVALIDA", prompt)
 
