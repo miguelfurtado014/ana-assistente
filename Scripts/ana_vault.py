@@ -9,7 +9,7 @@ from pathlib import Path
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
-VAULT = Path(os.environ.get("FRIDAY_VAULT") or "G:/Meu Drive/Obsidian/Trabalho")
+VAULT = Path(os.environ.get("ANA_VAULT") or os.environ.get("FRIDAY_VAULT") or "G:/Meu Drive/Obsidian/Trabalho")
 SECTIONS = re.compile(
     r"^## (?:Afazeres|Lista de afazeres da semana|Aguardando terceiros|"
     r"Resumo do dia|Registro diário|Fechamento da semana)[ \t]*\n.*?(?=^## |\Z)", re.M | re.S
@@ -245,29 +245,37 @@ def query_bases(message, today, vault=VAULT, *, all_pending=False, period_spec=N
     return result
 
 
-def morning_pending(day, vault=VAULT):
-    snapshot = query_bases(day.isoformat(), day, vault, all_pending=True)
-    groups = {"hoje": [], "outras_pendencias": [], "aguardando_terceiros": []}
+def morning_pending(day, vault=VAULT, *, include_events=True):
+    date_key = day.isoformat()
+    snapshot = query_bases(date_key, day, vault, all_pending=True)
+    groups = {"eventos": [], "hoje": [], "outras_pendencias": [], "aguardando_terceiros": []}
     for note in snapshot["atividades"]:
         status = str(note.get("situacao") or "")
-        if is_closed(note):
-            continue
         title = str(note.get("atividade") or "")
+        if not title:
+            continue
         event = str(note.get("tipo_atividade") or "").casefold() in {"evento", "compromisso", "reunião"}
         event = event or bool(re.search(r"\b(daily|reuniões?|reunião|evento|compromisso)\b", title, re.I))
         timing = " ".join(str(note.get(key) or "") for key in ("hora", "prazo", "prazo_texto", "atividade"))
-        if event and re.search(r"\b\d{1,2}(?::\d{2}|h\d{0,2})\b", timing, re.I):
+        time = re.search(r"\b(\d{1,2})(?::(\d{2})|h(\d{0,2}))\b", timing, re.I)
+        today = note.get("data") == date_key or date_key in (note.get("periodos") or [])
+        line = f"{title} — {status}" if status else title
+        if event and today and include_events:
+            if time:
+                hour = f"{int(time[1]):02d}:{time[2] or time[3] or '00'}"
+                line = f"{hour} — {line}"
+            groups["eventos"].append(line)
             continue
-        if not title:
+        if is_closed(note) or (event and time):
             continue
         if "aguardando" in status.casefold():
             group = "aguardando_terceiros"
         else:
             group = "hoje" if note.get("data") == day.isoformat() else "outras_pendencias"
-        line = f"{title} — {status}" if status else title
         if deadline := (note.get("prazo_texto") or note.get("prazo")):
             line += f" · Prazo {deadline}"
         groups[group].append(line)
+    groups["eventos"].sort(key=lambda line: (not line[0].isdigit(), line))
     return groups
 
 

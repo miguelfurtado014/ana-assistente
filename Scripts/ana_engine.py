@@ -19,12 +19,12 @@ from queue import Empty, Queue
 from threading import Thread
 from zoneinfo import ZoneInfo
 
-from friday_vault import VAULT, find_profile, local_agenda, local_status, morning_pending, properties, query_periods, search_vault
-from friday_work import DetailsRequired, StartDateRequired, WorkConflict, commit_demands, demand_snapshot, is_meeting, one_line, prepare_periods, stage_new_demand, stage_person, update_demand
+from ana_vault import VAULT, find_profile, local_agenda, local_status, morning_pending, properties, query_periods, search_vault
+from ana_work import DetailsRequired, StartDateRequired, WorkConflict, commit_demands, demand_snapshot, is_meeting, one_line, prepare_periods, stage_new_demand, stage_person, update_demand
 
 ROOT = Path(__file__).resolve().parents[1]
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-PREFERENCES = ROOT / "Scripts" / "Friday.Preferencias.json"
+PREFERENCES = ROOT / "Scripts" / "Ana.Preferencias.json"
 BRAZIL = ZoneInfo("America/Sao_Paulo")
 APP_NAME = "A.N.A."
 APP_EXPANSION = "Assistente de Notas e Agenda"
@@ -42,6 +42,15 @@ MORNING = re.compile(
     r"\s+(?:d[ae]s?|d[oa])\s+0?8\s*(?:h|:)\s*15\b", re.I
 )
 GREETINGS = ("Bom dia, chefe.", "Bom dia, Miguel. Aqui vai o seu planejamento.", "Bom dia, chefe. Vamos ao que está em aberto.")
+MORNING_EVENTS = "eventos_rotina_matinal"
+MORNING_EVENT_CHANGE = re.compile(
+    r"\b(?:ajuste|configure|mude|altere|inclua|mostre|exiba|omita|exclua|oculte|deixe)\b"
+    r".*\b(?:eventos?|compromissos?|reuni[ãa]o|reuniões|daily|horário marcado)\b", re.I,
+)
+MORNING_EVENT_HIDE = re.compile(
+    r"\b(?:omita|exclua|oculte|sem (?:os )?eventos|deixe(?: .{0,50})? de fora|"
+    r"n[ãa]o (?:mostre|mostrar|inclua|incluir|exiba|exibir)|s[oó] (?:as )?pendências)\b", re.I,
+)
 PREFERENCE_REQUEST = re.compile(
     r"^\s*/preferencias\b|\b(?:salve|guarde|registre|mude|troque|apague|remova|esqueça)\b"
     r".{0,100}\b(?:preferências?|memória|regra)\b|\b(?:lembre-se|de agora em diante|a partir de agora)\b",
@@ -50,6 +59,8 @@ PREFERENCE_REQUEST = re.compile(
 
 
 def preferences(path=PREFERENCES):
+    if path.name == "Ana.Preferencias.json" and not path.exists():
+        path = path.with_name("Friday.Preferencias.json")
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
@@ -158,7 +169,7 @@ def read_windows_location():
         if interpreter.name.casefold() == "pythonw.exe":
             interpreter = interpreter.with_name("python.exe")
         result = subprocess.run(
-            [str(interpreter), "-B", "-c", "import asyncio,json; from friday_engine import windows_location; "
+            [str(interpreter), "-B", "-c", "import asyncio,json; from ana_engine import windows_location; "
              "print(json.dumps(asyncio.run(windows_location())))"],
             cwd=ROOT / "Scripts", capture_output=True, encoding="utf-8", timeout=12, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -459,7 +470,7 @@ def routine_work_operations(message, snapshots, today):
     return operations
 
 
-class FridayEngine:
+class AnaEngine:
     def __init__(self, home=CODEX_HOME, vault=VAULT, preference_file=PREFERENCES, *, work_enabled=False, state=None):
         self.home = home
         self.vault = vault
@@ -534,6 +545,18 @@ class FridayEngine:
 
     def answer(self, message, image):
         now = datetime.now(BRAZIL)
+        if not image and MORNING_EVENT_CHANGE.search(message) and (
+            MORNING.search(message)
+            or re.search(r"\b(?:boletim|resumo matinal|rotina matinal|pr[oó]ximas vezes|daqui em diante)\b", message, re.I)
+        ):
+            include = not MORNING_EVENT_HIDE.search(message)
+            apply_preference({
+                "acao": "salvar", "chave": MORNING_EVENTS, "valor": "incluir" if include else "omitir",
+            }, self.preference_file)
+            return (
+                "Pronto, chefe. Vou mostrar todos os compromissos do dia no resumo das 8h15."
+                if include else "Pronto, chefe. Vou omitir os compromissos com horário marcado do resumo das 8h15."
+            )
         if not image and MORNING.search(message):
             return self.morning_briefing(now, prepare=self.work_enabled)
         if not image and re.fullmatch(r"(?i)\s*(?:/tokens|balanço (?:diário )?(?:de )?tokens|consumo de tokens(?: hoje)?)\??\s*", message):
@@ -858,7 +881,8 @@ class FridayEngine:
                 self.report("preparar_periodos", error)
                 preparation_error = True
         try:
-            pending = morning_pending(now.date(), self.vault)
+            include_events = preferences(self.preference_file).get(MORNING_EVENTS) != "omitir"
+            pending = morning_pending(now.date(), self.vault, include_events=include_events)
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.report("consultar_rotina", error)
             pending = None
@@ -867,6 +891,8 @@ class FridayEngine:
         if pending is None:
             tasks.extend(["", "Não consegui consultar as pendências no Obsidian."])
         else:
+            if pending["eventos"]:
+                tasks.extend(["", "• Compromissos de hoje", *(f"  - {item}" for item in pending["eventos"])])
             for label, key in (
                 (f"Hoje — {now:%d/%m}", "hoje"),
                 ("Pendências de outros dias ou sem data", "outras_pendencias"),
@@ -878,7 +904,7 @@ class FridayEngine:
             tasks.extend(["", "Parte da preparação dos próximos dias ficou pendente, chefe."])
         try:
             # Uma conversa separada mantém as notas do trabalho fora do pedido de previsão.
-            weather = FridayEngine(home=self.home).ask_codex(
+            weather = AnaEngine(home=self.home).ask_codex(
                 f"Consulte a web e responda apenas com a previsão meteorológica de {now:%d/%m/%Y}, "
                 "no horário de Brasília, para Itajubá (MG) e Jundiaí (SP). "
                 "Use uma linha por cidade, com mínima, máxima e chance ou período de chuva quando confirmados. "

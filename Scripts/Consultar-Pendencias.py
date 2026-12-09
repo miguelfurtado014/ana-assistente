@@ -6,7 +6,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from friday_vault import VAULT, is_closed, iso_week, query_bases
+from ana_vault import VAULT, is_closed, iso_week, query_bases
 
 
 def main():

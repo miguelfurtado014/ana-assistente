@@ -9,23 +9,25 @@ import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageTk
-from friday_engine import APP_NAME, BRAZIL, FridayEngine, Usage, get_display_usage, quota_remaining, usage_message
-from friday_vault import VAULT
-from friday_state import StateStore, state_path
+from ana_engine import APP_NAME, BRAZIL, AnaEngine, Usage, get_display_usage, quota_remaining, usage_message
+from ana_vault import VAULT
+from ana_state import StateStore, state_path
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "Assets"
 PORTRAIT = ASSETS / "Ana.png"
 ICON = ASSETS / "Ana.ico"
-BACKGROUND = "#110d16"
-PANEL = "#1d1725"
-TEXT = "#f5ebf6"
-PINK = "#ff7aba"
-AMBER = "#efbc76"
-TRACK = "#493a4e"
+BACKGROUND = "#101010"
+PANEL = "#1d1d1d"
+TEXT = "#ededed"
+ACCENT = "#d6d6d6"
+SECONDARY = "#b4b4b4"
+TRACK = "#505050"
+HOVER = "#686868"
+DISABLED = "#909090"
 
 
 class QuotaIndicator(tk.Frame):
@@ -34,8 +36,8 @@ class QuotaIndicator(tk.Frame):
         self.ring_size = round(32 * scale)
         self.ring = tk.Label(self, bg=BACKGROUND, borderwidth=0, padx=0, pady=0)
         self.ring.pack()
-        tk.Label(self, text=name, bg=BACKGROUND, fg=AMBER, font=("Segoe UI", 9)).pack()
-        self.percent = tk.Label(self, bg=BACKGROUND, fg=AMBER, font=("Segoe UI", 9))
+        tk.Label(self, text=name, bg=BACKGROUND, fg=SECONDARY, font=("Segoe UI", 9)).pack()
+        self.percent = tk.Label(self, bg=BACKGROUND, fg=SECONDARY, font=("Segoe UI", 9))
         self.percent.pack()
         self.show_remaining(None)
 
@@ -49,23 +51,23 @@ class QuotaIndicator(tk.Frame):
         stroke = round(size * 3 / 32)
         draw.ellipse(bounds, outline=TRACK, width=stroke)
         if remaining == 100:
-            draw.ellipse(bounds, outline=PINK, width=stroke)
+            draw.ellipse(bounds, outline=ACCENT, width=stroke)
         elif remaining:
-            draw.arc(bounds, start=-90, end=-90 + 3.6 * remaining, fill=PINK, width=stroke)
+            draw.arc(bounds, start=-90, end=-90 + 3.6 * remaining, fill=ACCENT, width=stroke)
         resized = image.resize((self.ring_size, self.ring_size), Image.Resampling.LANCZOS)
         self.ring_image = ImageTk.PhotoImage(resized, master=self)
         self.ring.configure(image=self.ring_image)
         self.percent.configure(text="—" if remaining is None else f"{remaining:g}%")
 
 
-class FridayWindow:
+class AnaWindow:
     def __init__(self, root, test_vault=None):
         self.root = root
         self.attachment = None
         self.test_vault = test_vault
         self.state = StateStore(state_path() if test_vault is None else test_vault / ".friday-estado.sqlite3")
-        self.engine = FridayEngine(work_enabled=True, state=self.state) if test_vault is None else FridayEngine(
-            vault=test_vault, preference_file=test_vault / "Friday.Preferencias.json", work_enabled=True, state=self.state,
+        self.engine = AnaEngine(work_enabled=True, state=self.state) if test_vault is None else AnaEngine(
+            vault=test_vault, preference_file=test_vault / "Ana.Preferencias.json", work_enabled=True, state=self.state,
         )
         self.worker = ThreadPoolExecutor(max_workers=2)
         self.reply_job = None
@@ -81,6 +83,12 @@ class FridayWindow:
         scale = root.winfo_fpixels("1i") / 96
         if sys.platform == "win32":
             root.iconbitmap(default=str(ICON))
+            root.update_idletasks()
+            window = ctypes.windll.user32.GetParent(ctypes.c_void_p(root.winfo_id()))
+            dark = ctypes.c_int(1)
+            set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+            if set_attribute(ctypes.c_void_p(window), 20, ctypes.byref(dark), ctypes.sizeof(dark)):
+                set_attribute(ctypes.c_void_p(window), 19, ctypes.byref(dark), ctypes.sizeof(dark))
 
         body = tk.Frame(root, bg=BACKGROUND, padx=18, pady=18)
         body.pack(fill=tk.BOTH, expand=True)
@@ -96,7 +104,7 @@ class FridayWindow:
         self.avatar = ImageTk.PhotoImage(avatar, master=root)
         tk.Label(self.header, image=self.avatar, bg=BACKGROUND).grid(row=0, column=0, padx=(0, 12))
         tk.Label(
-            self.header, text=APP_NAME, bg=BACKGROUND, fg=PINK,
+            self.header, text=APP_NAME, bg=BACKGROUND, fg=ACCENT,
             font=("Consolas", 20, "bold"),
         ).grid(row=0, column=1, sticky="w")
         self.quotas = []
@@ -112,15 +120,23 @@ class FridayWindow:
         transcript.grid(row=1, column=0, sticky="nsew", pady=(0, 12))
         self.history = tk.Text(
             transcript, bg=PANEL, fg=TEXT, font=("Consolas", 11), relief="flat",
+            selectbackground=TRACK, selectforeground=TEXT,
             wrap="word", padx=12, pady=12, width=1, height=1,
         )
-        scrollbar = tk.Scrollbar(transcript, command=self.history.yview)
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure(
+            "Ana.Vertical.TScrollbar", background=TRACK, troughcolor=PANEL,
+            bordercolor=PANEL, lightcolor=TRACK, darkcolor=TRACK, arrowcolor=TEXT,
+        )
+        style.map("Ana.Vertical.TScrollbar", background=[("active", HOVER)])
+        scrollbar = ttk.Scrollbar(transcript, command=self.history.yview, style="Ana.Vertical.TScrollbar")
         self.history.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self.history.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.history.configure(state="disabled")
-        self.history.tag_configure("assistente", foreground=PINK)
-        self.history.tag_configure("usuario", foreground=AMBER)
+        self.history.tag_configure("assistente", foreground=ACCENT)
+        self.history.tag_configure("usuario", foreground=SECONDARY)
         self.history.tag_configure("negrito", font=("Consolas", 11, "bold"))
 
         composer = tk.Frame(body, bg=BACKGROUND)
@@ -128,26 +144,27 @@ class FridayWindow:
         composer.columnconfigure(0, weight=1)
         self.entry = tk.Entry(
             composer, bg=PANEL, fg=TEXT, insertbackground=TEXT, font=("Consolas", 11),
-            relief="flat", highlightthickness=1, highlightbackground=TRACK, highlightcolor=PINK,
+            relief="flat", highlightthickness=1, highlightbackground=TRACK, highlightcolor=ACCENT,
+            selectbackground=TRACK, selectforeground=TEXT,
         )
         self.entry.grid(row=0, column=0, sticky="ew", ipady=6)
         tk.Button(
-            composer, text="＋ Anexar imagem", command=self.choose_image, bg=PANEL, fg=AMBER,
-            activebackground=TRACK, activeforeground=AMBER, relief="flat", padx=10, pady=5,
+            composer, text="＋ Anexar imagem", command=self.choose_image, bg=PANEL, fg=SECONDARY,
+            activebackground=TRACK, activeforeground=TEXT, relief="flat", padx=10, pady=5,
         ).grid(row=0, column=1, padx=6)
         self.send_button = tk.Button(
-            composer, text="➤ Enviar", command=self.send, bg=PANEL, fg=PINK,
-            activebackground=TRACK, activeforeground=PINK,
-            disabledforeground="#9f7891", relief="flat", padx=10, pady=5,
+            composer, text="➤ Enviar", command=self.send, bg=PANEL, fg=ACCENT,
+            activebackground=TRACK, activeforeground=TEXT,
+            disabledforeground=DISABLED, relief="flat", padx=10, pady=5,
         )
         self.send_button.grid(row=0, column=2)
         self.entry.bind("<Return>", self.send)
         self.attachment_row = tk.Frame(composer, bg=BACKGROUND)
-        self.attachment_label = tk.Label(self.attachment_row, bg=BACKGROUND, fg=AMBER, anchor="w")
+        self.attachment_label = tk.Label(self.attachment_row, bg=BACKGROUND, fg=SECONDARY, anchor="w")
         self.attachment_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         tk.Button(
             self.attachment_row, text="Remover", command=self.clear_image, bg=PANEL,
-            fg=TEXT, relief="flat",
+            fg=TEXT, activebackground=TRACK, activeforeground=TEXT, relief="flat",
         ).pack(side=tk.RIGHT)
         self.entry.focus_set()
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -341,7 +358,7 @@ def main():
         app_id = "Miguel.Secretaria.FRIDAY.Teste" if test_vault else "Miguel.Secretaria.FRIDAY"
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
     root = tk.Tk()
-    preview = FridayWindow(root, test_vault)
+    preview = AnaWindow(root, test_vault)
     try:
         if args.verificar_janela:
             preview.verify()

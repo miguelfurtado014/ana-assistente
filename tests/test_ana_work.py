@@ -9,10 +9,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Scripts"))
 
-from friday_engine import BRAZIL, FridayEngine, get_usage, record_turn_usage, start_date_reply
-from friday_state import StateStore
-from friday_vault import find_periods, properties, query_bases, read_note
-from friday_work import OPERATIONAL, WorkConflict, demand_snapshot, prepare_periods, update_demand
+from ana_engine import BRAZIL, AnaEngine, get_usage, record_turn_usage, start_date_reply
+from ana_state import StateStore
+from ana_vault import find_periods, properties, query_bases, read_note
+from ana_work import OPERATIONAL, WorkConflict, demand_snapshot, prepare_periods, update_demand
 
 DAY = date(2026, 12, 8)
 
@@ -80,9 +80,9 @@ class WorkTests(unittest.TestCase):
 
     def test_follow_up_is_used_to_finish_pending_completion(self):
         self.update(acao="iniciar")
-        engine = FridayEngine(vault=self.vault, preference_file=self.vault / "preferencias.json", work_enabled=True)
+        engine = AnaEngine(vault=self.vault, preference_file=self.vault / "preferencias.json", work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
             clock.now.return_value = now
             model.side_effect = [
                 json.dumps({"acao": "perguntar", "pergunta": "Qual foi o resultado, chefe?"}),
@@ -99,14 +99,14 @@ class WorkTests(unittest.TestCase):
         second = self.note.with_name("Segunda demanda.md")
         second.write_bytes(self.note.read_bytes().replace(b"teste:friday", b"teste:segunda")
                            .replace(b'Demanda de teste F.R.I.D.A.Y"', b'Segunda demanda"'))
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
         operation = {"acao": "atualizar", "operacoes": [
             {"acao": "iniciar", "id": 0},
             {"acao": "concluir", "id": 1},
         ]}
         before = self.note.read_bytes(), second.read_bytes()
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
             clock.now.return_value = now
             model.return_value = json.dumps(operation)
             self.assertIn("Sobre Segunda demanda", engine.reply("Iniciei a primeira demanda e concluí a segunda."))
@@ -120,7 +120,7 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(read_note(second).count("resultado negativo"), 1)
 
     def test_batch_rolls_back_prior_write_on_conflict(self):
-        from friday_work import commit_demands, replace_checked
+        from ana_work import commit_demands, replace_checked
 
         second = self.note.with_name("Segunda demanda.md")
         second.write_bytes(b"anterior")
@@ -131,7 +131,7 @@ class WorkTests(unittest.TestCase):
                 raise WorkConflict("Alteração concorrente.")
             replace_checked(path, before, after)
 
-        with patch("friday_work.replace_checked", side_effect=replace):
+        with patch("ana_work.replace_checked", side_effect=replace):
             with self.assertRaises(WorkConflict):
                 commit_demands([(self.note, original, b"nova"), (second, b"anterior", b"nova")])
         self.assertEqual(self.note.read_bytes(), original)
@@ -141,13 +141,13 @@ class WorkTests(unittest.TestCase):
         second = self.note.with_name("FUP.md")
         second.write_bytes(self.note.read_bytes().replace(b"teste:friday", b"teste:fup")
                            .replace(b'Demanda de teste F.R.I.D.A.Y"', b'FUP"'))
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
         planned = {"acao": "atualizar", "operacoes": [
             {"acao": "concluir", "id": 0, "resultado": "Daily realizada"},
             {"acao": "iniciar", "id": 1},
         ]}
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
             clock.now.return_value = now
             model.return_value = json.dumps(planned)
             self.assertIn("data real de início", engine.reply("A daily foi concluída e o FUP foi iniciado."))
@@ -169,9 +169,9 @@ class WorkTests(unittest.TestCase):
         fup.write_bytes(original.replace(b'Demanda de teste F.R.I.D.A.Y"', b'FUP semanal etapa 1"'))
         future_fup = self.note.with_name("FUP segunda etapa.md")
         future_fup.write_bytes(fup.read_bytes().replace(b"2026-12-08", b"2026-12-09"))
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
             clock.now.return_value = now
             model.side_effect = AssertionError("Esse pedido deve ser resolvido localmente.")
             message = "daily do time de CS concluída, e o FUP foi iniciado"
@@ -218,11 +218,11 @@ class WorkTests(unittest.TestCase):
 
     def test_scheduled_run_retries_when_vault_is_unavailable(self):
         state = StateStore(self.vault / "estado.sqlite3")
-        engine = FridayEngine(vault=self.vault, state=state)
+        engine = AnaEngine(vault=self.vault, state=state)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
         self.assertIsNone(state.claim_morning(now, due=True, legacy_done=True))
         self.assertEqual(state.claim_morning(now, due=True), 1)
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "morning_briefing") as routine:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "morning_briefing") as routine:
             clock.now.return_value = now
             routine.side_effect = [OSError(), "Bom dia, chefe."]
             self.assertIn("tentar novamente", engine.run_scheduled_morning(now, 1))
@@ -249,9 +249,9 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(properties(self.note)["periodos"], ["2026-W50", "2026-12-08"])
 
     def test_multi_period_agenda_is_local(self):
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
             clock.now.return_value = now
             result = engine.reply("O que tenho hoje e semana passada?")
             self.assertIn("Hoje — 08/12", result)
@@ -262,13 +262,13 @@ class WorkTests(unittest.TestCase):
 
     def test_pending_start_resumes_after_reopening(self):
         state = StateStore(self.vault / "estado.sqlite3")
-        engine = FridayEngine(vault=self.vault, state=state, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, state=state, work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
             clock.now.return_value = now
             model.return_value = '{"acao":"concluir","id":0,"resultado":"Arquivo entregue"}'
             self.assertIn("data real de início", engine.reply("Concluí a demanda."))
-            reopened = FridayEngine(vault=self.vault, state=state, work_enabled=True)
+            reopened = AnaEngine(vault=self.vault, state=state, work_enabled=True)
             with patch.object(reopened, "ask_codex") as reopened_model:
                 self.assertIn("Atualização registrada", reopened.reply("Hoje mesmo."))
                 reopened_model.assert_not_called()
@@ -277,11 +277,11 @@ class WorkTests(unittest.TestCase):
 
     def test_confirmed_new_profile_is_linked_to_pending_demand(self):
         self.update(acao="iniciar")
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
         update = {"acao": "aguardar", "id": 0, "envolvidos": ["Vinícius Exemplo"]}
         create = {"acao": "criar_pessoa", "nome": "Vinícius Exemplo", "funcao": "Técnico"}
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
             clock.now.return_value = now
             model.side_effect = [json.dumps(update), json.dumps({"acao":"atualizar","operacoes":[update,create]})]
             self.assertIn("Posso cadastrá-lo", engine.reply("Estou aguardando o técnico Vinícius Exemplo."))
@@ -293,13 +293,13 @@ class WorkTests(unittest.TestCase):
         self.assertIn("[[04 - Pessoas/A confirmar/Vinícius Exemplo|Vinícius Exemplo]]", properties(self.note)["responsaveis"])
 
     def test_reported_name_alone_does_not_create_a_profile(self):
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         with patch.object(engine, "ask_codex", return_value='{"acao":"criar_pessoa","nome":"Pessoa Exemplo"}'):
             self.assertIn("Posso cadastrá-lo", engine.reply("O nome dele é Pessoa Exemplo."))
         self.assertFalse((self.vault / "04 - Pessoas").exists())
 
     def test_ana_and_legacy_name_greet_without_model(self):
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         with patch.object(engine, "ask_codex", side_effect=AssertionError("A saudação é local.")):
             for name in ("Ana?", "A.N.A.", "Friday?", "F.R.I.D.A.Y"):
                 self.assertIn("chefe", engine.reply(name))
@@ -312,17 +312,25 @@ class WorkTests(unittest.TestCase):
         profile = self.vault / "04 - Pessoas" / "CS" / "Porfírio.md"
         profile.parent.mkdir(parents=True)
         profile.write_text("# Porfírio\n", encoding="utf-8")
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        preference_file = self.vault / "preferencias.json"
+        engine = AnaEngine(vault=self.vault, preference_file=preference_file, work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
-        with patch("friday_engine.datetime") as clock, patch.object(
-            FridayEngine, "ask_codex", return_value="Itajubá e Jundiaí"
+        with patch("ana_engine.datetime") as clock, patch.object(
+            AnaEngine, "ask_codex", return_value="Itajubá e Jundiaí"
         ):
             clock.now.return_value = now
+            reply = engine.reply("Execute a programação das 8h15")
+            self.assertIn("09:30 — Daily do time de CS", reply)
+            self.assertNotIn("Reunião do time SICAR com Porfírio", reply)
+            self.assertIn("Pronto", engine.reply("Omita os eventos com horário marcado do resumo das 8h15"))
+            reopened = AnaEngine(vault=self.vault, preference_file=preference_file, work_enabled=True)
+            self.assertNotIn("Daily do time de CS", reopened.reply("Execute a programação das 8h15"))
+            self.assertIn("Pronto", reopened.reply("ajuste para as próximas vezes ele mostrar os eventos do dia sem exceção"))
             reply = engine.reply("Execute a programação das 8h15")
         self.assertTrue(reply.startswith("Bom dia"))
         self.assertLess(reply.index("Itajubá e Jundiaí"), reply.index("Hoje"))
         self.assertIn("Demanda de teste", reply)
-        self.assertNotIn("Daily do time de CS", reply)
+        self.assertIn("09:30 — Daily do time de CS", reply)
         self.assertTrue((self.vault / OPERATIONAL / "Diário" / "2026-12-15.md").is_file())
 
     def test_python_turn_totals_follow_brasilia_day(self):
@@ -330,14 +338,14 @@ class WorkTests(unittest.TestCase):
         now = datetime(2026, 12, 8, 23, 59, tzinfo=BRAZIL)
         usage = {"input_tokens": 11, "cached_input_tokens": 6, "output_tokens": 3}
         record_turn_usage(usage, database=database, now=now)
-        with patch("friday_engine.usage_database", return_value=database):
+        with patch("ana_engine.usage_database", return_value=database):
             today = get_usage(home=self.vault, now=now)
             tomorrow = get_usage(home=self.vault, now=now + timedelta(minutes=1))
         self.assertEqual((today.total, today.cached, today.records), (14, 6, 1))
         self.assertEqual(tomorrow.records, 0)
 
     def test_create_activity_appears_in_both_periods_and_is_idempotent(self):
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
         profiles = self.vault / "04 - Pessoas" / "Equipe"
         profiles.mkdir(parents=True)
@@ -345,7 +353,7 @@ class WorkTests(unittest.TestCase):
         operation = {"acao": "atualizar", "operacoes": [
             {"acao": "criar", "atividade": "Coleta de oscilografias para o time de teste", "data": DAY.isoformat()},
         ]}
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
             clock.now.return_value = now
             model.return_value = json.dumps(operation)
             self.assertIn("pode confirmar", engine.reply("Insira uma coleta nas atividades de hoje."))
@@ -374,9 +382,9 @@ class WorkTests(unittest.TestCase):
         self.assertIn("Atividades.base", read_note(self.vault / OPERATIONAL / "Diário" / "2026-12-08.md"))
 
     def test_declarative_status_enters_write_route(self):
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         now = datetime(2026, 12, 8, 8, 15, tzinfo=BRAZIL)
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
             clock.now.return_value = now
             model.return_value = '{"acao":"atualizar","operacoes":[{"acao":"iniciar","id":0}]}'
             self.assertIn("Atualização registrada", engine.reply("Demanda de teste iniciada"))
@@ -400,9 +408,9 @@ class WorkTests(unittest.TestCase):
         self.note.write_bytes(raw)
         other = self.note.with_name("Reuniao posterior.md")
         other.write_bytes(raw.replace(b"2026-12-08", b"2026-12-09"))
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         now = datetime(2026, 12, 8, 15, 0, tzinfo=BRAZIL)
-        with patch("friday_engine.datetime") as clock, patch.object(
+        with patch("ana_engine.datetime") as clock, patch.object(
             engine, "ask_codex", side_effect=AssertionError("Reunião inequívoca deve ser encerrada localmente.")
         ):
             clock.now.return_value = now
@@ -412,9 +420,9 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(properties(other)["situacao"], "Planejada")
 
     def test_understands_update_without_command_words(self):
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         now = datetime(2026, 12, 8, 15, 0, tzinfo=BRAZIL)
-        with patch("friday_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
+        with patch("ana_engine.datetime") as clock, patch.object(engine, "ask_codex") as model:
             clock.now.return_value = now
             model.return_value = '{"acao":"atualizar","operacoes":[{"acao":"iniciar","id":0}]}'
             self.assertIn("Atualização registrada", engine.reply("Já estou mexendo na demanda de teste."))
@@ -422,7 +430,7 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(properties(self.note)["situacao"], "Em andamento")
 
     def test_consultation_and_uncertainty_do_not_write(self):
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         before = self.note.read_bytes()
         with patch.object(engine, "ask_codex") as model:
             model.side_effect = [
@@ -436,7 +444,7 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(self.note.read_bytes(), before)
 
     def test_image_only_does_not_authorize_a_change(self):
-        engine = FridayEngine(vault=self.vault, work_enabled=True)
+        engine = AnaEngine(vault=self.vault, work_enabled=True)
         before = self.note.read_bytes()
         with patch.object(engine, "ask_codex", return_value='{"acao":"iniciar","id":0}'):
             self.assertIn("O que você quer", engine.reply("", self.vault / "captura.png"))
@@ -446,13 +454,13 @@ class WorkTests(unittest.TestCase):
         home = self.vault / "codex"
         (home / "agents").mkdir(parents=True)
         (home / "agents" / "friday.toml").write_text("CONFIGURACAO GLOBAL INVALIDA", encoding="utf-8")
-        engine = FridayEngine(home=home, work_enabled=True)
+        engine = AnaEngine(home=home, work_enabled=True)
         events = "\n".join(json.dumps(event) for event in (
             {"type": "thread.started", "thread_id": "teste"},
             {"type": "item.completed", "item": {"type": "agent_message", "text": "Tudo certo, chefe."}},
             {"type": "turn.completed"},
         ))
-        with patch("friday_engine.codex_path", return_value="codex.exe"), patch("friday_engine.subprocess.run") as run:
+        with patch("ana_engine.codex_path", return_value="codex.exe"), patch("ana_engine.subprocess.run") as run:
             run.return_value.stdout = events
             run.return_value.returncode = 0
             self.assertEqual(engine.ask_codex("Olá", None), "Tudo certo, chefe.")

@@ -26,7 +26,7 @@ Ao atualizar uma demanda, a A.N.A. pede os dados necessários que faltarem. Por 
 
 O boletim começa com uma saudação e a previsão do tempo para Itajubá (MG) e Jundiaí (SP). Em seguida, mostra as atividades do dia, as pendências de outros dias ou sem data e o que está aguardando terceiros. Use “Execute o resumo das 8h15” para dispará-lo pelo chat.
 
-Na versão publicada, os compromissos com horário marcado aparecem na consulta da agenda e ficam fora do boletim. A inclusão desses eventos no boletim e o ajuste pelo chat ainda estão em desenvolvimento. O pedido previsto é “Ajuste para as próximas vezes mostrar os eventos do dia sem exceção”.
+O boletim inclui os compromissos do dia por padrão. Você pode mudar essa preferência pelo chat com “Omita os eventos com horário marcado do resumo das 8h15” ou “Ajuste para as próximas vezes mostrar os eventos do dia sem exceção”.
 
 A abertura automática depende do Agendador de Tarefas do Windows na sua máquina. Os horários do boletim seguem o horário de Brasília.
 
@@ -36,7 +36,7 @@ A abertura automática depende do Agendador de Tarefas do Windows na sua máquin
 2. Quando a tarefa precisa do modelo, a A.N.A. usa o Codex CLI com a autenticação existente. A previsão do tempo depende de consulta online.
 3. Se houver uma atualização, o aplicativo valida a operação, grava na nota da demanda e verifica o resultado antes de confirmar no chat.
 
-As preferências ficam salvas localmente em `Scripts/Friday.Preferencias.json`. Os indicadores no canto superior direito mostram a cota restante do Codex em **5 horas** e na **semana**. Abrir a janela ou consultar os indicadores dispensa uma chamada ao modelo. Quando o boletim é disparado, a consulta da previsão pode usar o Codex.
+As preferências ficam salvas localmente em `Scripts/Ana.Preferencias.json`. Os indicadores no canto superior direito mostram a cota restante do Codex em **5 horas** e na **semana**. Abrir a janela ou consultar os indicadores dispensa uma chamada ao modelo. Quando o boletim é disparado, a consulta da previsão pode usar o Codex.
 
 ## Instalação no Windows
 
@@ -44,11 +44,11 @@ Instale o Python 3.13 com Tkinter e autentique o Codex CLI. Na pasta do projeto,
 
 ```powershell
 python -m pip install -r requirements.txt
-$env:FRIDAY_VAULT = 'C:\Caminho\Do\Cofre'
+$env:ANA_VAULT = 'C:\Caminho\Do\Cofre'
 pythonw -B Scripts/Ana.pyw
 ```
 
-Aponte `FRIDAY_VAULT` para um cofre já preparado com `Secretaria em Bases/Virada.json`, `Secretaria em Bases/Demandas` e as pastas `Diário` e `Semanas` dentro de `Secretaria em Bases`. As consultas a períodos anteriores à transição usam `Histórico em Bases`.
+Aponte `ANA_VAULT` para um cofre já preparado com `Secretaria em Bases/Virada.json`, `Secretaria em Bases/Demandas` e as pastas `Diário` e `Semanas` dentro de `Secretaria em Bases`. As consultas a períodos anteriores à transição usam `Histórico em Bases`.
 
 ## Testes e ferramentas
 

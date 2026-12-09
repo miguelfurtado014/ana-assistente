@@ -2,6 +2,7 @@
 /AGENTS.md
 /Backups/
 /Scripts/Friday.Preferencias.json
+/Scripts/Ana.Preferencias.json
 *.zip
 *.sqlite3*
 __pycache__/

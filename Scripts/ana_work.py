@@ -13,7 +13,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.nodes import MappingNode, SequenceNode
 
-from friday_vault import iso_week, properties, read_note
+from ana_vault import iso_week, properties, read_note
 
 OPERATIONAL = "Secretaria em Bases"
 FRONT = re.compile(r"\A---\r?\n(?P<fields>.*?)\r?\n---(?=\r?\n|\Z)", re.S)
